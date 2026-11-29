@@ -1,4 +1,4 @@
-// 吃饭记录：手机上记开吃/吃完时间 + 照片 + 简单内容，数据只存在本机（IndexedDB），
+// 吃饭记录：手机上记开吃时间、用时、照片和简单内容，改动自动保存；数据只存在本机（IndexedDB），
 // 定期导出成 zip（meals.json + photos/）存到 OneDrive，给电脑上的 MealCurve 读。
 import { makeZip } from './zip.js';
 
@@ -16,8 +16,19 @@ const pad = (n) => String(n).padStart(2, '0');
 export const localIso = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 const parseLocal = (s) => { const [d, t = '00:00:00'] = s.split('T'); const [y, m, dd] = d.split('-').map(Number); const [h, mi, se = 0] = t.split(':').map(Number); return new Date(y, m - 1, dd, h, mi, se); };
 const hm = (s) => s ? s.slice(11, 16) : '';
-const guessSlot = (iso) => { const h = parseLocal(iso).getHours(); return h >= 5 && h < 10.5 ? 1 : h >= 11 && h < 15 ? 2 : h >= 17 && h < 22 ? 3 : 4; };
-const durMin = (m) => m.end ? Math.round((parseLocal(m.end) - parseLocal(m.start)) / 60000) : null;
+// 正餐按开吃时间自动分早/午/晚：11 点前早餐、16 点前午餐，之后晚餐；勾了「加餐」就是加餐
+const mainSlot = (iso) => { const h = parseLocal(iso).getHours(); return h < 11 ? 1 : h < 16 ? 2 : 3; };
+const slotOf = (m) => (m.snack ? 4 : mainSlot(m.start));
+const durMin = (m) => (m.durationMin != null ? m.durationMin : m.end ? Math.round((parseLocal(m.end) - parseLocal(m.start)) / 60000) : null);
+const endOf = (start, dur) => (dur == null ? null : localIso(new Date(parseLocal(start).getTime() + dur * 60000)));
+// 旧记录（有吃完时间、有「哪一顿」）换算成新字段：用时、加餐；end/slot 由它们推出来，导出时照样带上
+function normalize(m) {
+  if (m.snack === undefined) m.snack = m.slot === 4;
+  m.durationMin = durMin(m);
+  m.end = endOf(m.start, m.durationMin);
+  m.slot = slotOf(m);
+  return m;
+}
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 
 // ---------- IndexedDB ----------
@@ -49,7 +60,7 @@ async function tx(store, mode, fn) {
 }
 const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 const allMeals = () => tx('meals', 'readonly', (s) => req(s.getAll()));
-const putMeal = (m) => { m.updatedAt = Date.now(); return tx('meals', 'readwrite', (s) => s.put(m)); };
+const putMeal = (m) => { normalize(m); m.updatedAt = Date.now(); return tx('meals', 'readwrite', (s) => s.put(m)); };
 const getPhoto = (id) => tx('photos', 'readonly', (s) => req(s.get(id)));
 const putPhoto = (p) => tx('photos', 'readwrite', (s) => s.put(p));
 const delPhoto = (id) => tx('photos', 'readwrite', (s) => s.delete(id));
@@ -76,23 +87,32 @@ async function photoUrl(id) {
 }
 
 // ---------- 状态 ----------
-const st = { meals: [], editing: null, pendingPhotoFor: null };
-const live = () => st.meals.find((m) => !m.deleted && !m.end && Date.now() - parseLocal(m.start) < 4 * 3600e3);
+const st = { meals: [], editing: null, pendingPhotoFor: null, pendingStart: null };
+const NEW = '__new__'; // 点了「开吃」、相机还开着：拍了照才真正记这一顿
 const unexported = () => { const t = LS.get('lastExport') || 0; return st.meals.filter((m) => m.updatedAt > t && !(m.deleted && m.createdAt > t)); };
 
-async function load() { st.meals = (await allMeals()).sort((a, b) => b.start.localeCompare(a.start)); render(); }
+async function load() { st.meals = (await allMeals()).map(normalize).sort((a, b) => b.start.localeCompare(a.start)); render(); }
 
 // ---------- 动作 ----------
 function askPhoto(mealId, album = false) {
+  flushSave();
   st.pendingPhotoFor = mealId;
   const inp = album ? $('#albumIn') : $('#camIn');
   inp.value = '';
   inp.click(); // 必须在点击事件里同步调用，iOS 才会打开相机
 }
 async function onFiles(files) {
-  const id = st.pendingPhotoFor;
-  if (!id || !files.length) return;
-  const m = st.meals.find((x) => x.id === id);
+  let id = st.pendingPhotoFor;
+  st.pendingPhotoFor = null;
+  if (!id || !files.length) return; // 退出相机没拍：不记
+  let m;
+  if (id === NEW) { // 开吃时间 = 点「开吃」那一刻
+    m = newMeal(st.pendingStart || localIso());
+    await putMeal(m);
+    id = m.id;
+  } else {
+    m = (await allMeals()).find((x) => x.id === id);
+  }
   if (!m) return;
   toast('正在保存照片…');
   for (const f of files) {
@@ -104,25 +124,24 @@ async function onFiles(files) {
   await putMeal(m);
   toast(files.length > 1 ? `存了 ${files.length} 张` : '照片已存');
   await load();
-  if (st.editing === id) openEdit(id);
+  if (st.editing === id) refreshSheetPhotos(st.meals.find((x) => x.id === id));
+  else openEdit(id);
 }
 $('#camIn').addEventListener('change', (e) => onFiles([...e.target.files]));
+$('#camIn').addEventListener('cancel', () => { st.pendingPhotoFor = null; });
 $('#albumIn').addEventListener('change', (e) => onFiles([...e.target.files]));
 
+const newMeal = (start) => ({ id: uid(), start, end: null, durationMin: null, snack: false, text: '', photos: [], test: false, group: '', subject: '', note: '', createdAt: Date.now(), deleted: false });
 async function startMeal(withPhoto) {
-  const now = localIso();
-  const m = { id: uid(), start: now, end: null, slot: guessSlot(now), text: '', photos: [], test: false, group: '', subject: '', note: '', createdAt: Date.now(), deleted: false };
-  if (withPhoto) askPhoto(m.id); // 先开相机（同步），再存
-  st.meals.unshift(m);
+  if (withPhoto) { // 只开相机；拍了照才记，退出相机就当没点
+    st.pendingStart = localIso();
+    askPhoto(NEW); // 必须在点击里同步调用，iOS 才会打开相机
+    return;
+  }
+  const m = newMeal(localIso());
   await putMeal(m);
-  render();
-}
-async function endMeal(id) {
-  const m = st.meals.find((x) => x.id === id);
-  m.end = localIso();
-  await putMeal(m);
-  toast(`吃了 ${durMin(m)} 分钟`);
   await load();
+  openEdit(m.id);
 }
 
 // ---------- 导出 ----------
@@ -167,53 +186,30 @@ async function exportZip(all) {
 }
 
 // ---------- 渲染 ----------
-let timerH;
 function render() {
   const app = $('#app');
   if (!LS.get('invited')) return renderGate(app);
-  const lv = live();
   const ux = unexported().length;
   const days = {};
-  for (const m of st.meals.filter((x) => !x.deleted && x !== lv)) (days[m.start.slice(0, 10)] ??= []).push(m);
+  for (const m of st.meals.filter((x) => !x.deleted)) (days[m.start.slice(0, 10)] ??= []).push(m);
   app.innerHTML = `<div class="wrap">
     <div class="top"><h1>吃饭记录</h1>
       <button class="badge ${ux ? '' : 'ok'}" id="bExport">${ux ? `${ux} 顿没导出 · 导出` : '都已导出'}</button></div>
-    ${lv ? `<div class="card live">
-        <h2>${SLOT[lv.slot]} · ${hm(lv.start)} 开吃</h2>
-        <div class="timer" id="timer"></div>
-        <div class="thumbs" id="liveThumbs"></div>
-        <input id="liveText" placeholder="吃的什么（简单写，回头再补）" value="${esc(lv.text)}">
-        <div style="height:10px"></div>
-        <button class="big stop" id="bEnd">吃完<small>记下结束时间</small></button>
-        <div class="row" style="margin-top:8px"><button id="bLivePh">+ 拍照</button><button id="bLiveEdit">编辑</button></div>
-      </div>`
-    : `<button class="big go" id="bStart" style="margin-top:8px">开吃<small>记下现在的时间，顺便拍一张</small></button>
-       <div class="row" style="margin-top:8px"><button id="bStartNoPh">开吃（不拍照）</button><button id="bManual">补记一顿</button></div>`}
+    <button class="big go" id="bStart" style="margin-top:8px">开吃<small>拍一张照就记下这一顿（时间按点按钮那一刻）</small></button>
+    <div class="row" style="margin-top:8px"><button id="bStartNoPh">开吃（不拍照）</button><button id="bManual">补记一顿</button></div>
     ${Object.keys(days).length ? Object.entries(days).map(([d, ms]) => `<div class="day">${dayLabel(d)}</div>${ms.map(mealRow).join('')}`).join('')
-      : (lv ? '' : '<div class="empty-list">还没有记录。吃饭前点上面的「开吃」。</div>')}
+      : '<div class="empty-list">还没有记录。吃饭前点上面的「开吃」。</div>'}
     <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button></div>
   </div>`;
   $('#bExport').onclick = () => exportZip(false);
   $('#bMore').onclick = openMore;
-  if (lv) {
-    $('#bEnd').onclick = () => endMeal(lv.id);
-    $('#bLivePh').onclick = () => askPhoto(lv.id);
-    $('#bLiveEdit').onclick = () => openEdit(lv.id);
-    const ti = $('#liveText');
-    ti.onchange = async () => { lv.text = ti.value.trim(); await putMeal(lv); };
-    fillThumbs($('#liveThumbs'), lv, false);
-    const tick = () => { const s = Math.floor((Date.now() - parseLocal(lv.start)) / 1000); const el = $('#timer'); if (el) el.textContent = `${pad(Math.floor(s / 60))}:${pad(s % 60)}`; };
-    clearInterval(timerH); tick(); timerH = setInterval(tick, 1000);
-  } else {
-    clearInterval(timerH);
-    $('#bStart').onclick = () => startMeal(true);
-    $('#bStartNoPh').onclick = () => startMeal(false);
-    $('#bManual').onclick = async () => {
-      const now = localIso();
-      const m = { id: uid(), start: now.slice(0, 14) + '00:00', end: null, slot: guessSlot(now), text: '', photos: [], test: false, group: '', subject: '', note: '', createdAt: Date.now(), deleted: false, manual: true };
-      await putMeal(m); await load(); openEdit(m.id);
-    };
-  }
+  $('#bStart').onclick = () => startMeal(true);
+  $('#bStartNoPh').onclick = () => startMeal(false);
+  $('#bManual').onclick = async () => {
+    const m = newMeal(localIso().slice(0, 14) + '00:00');
+    m.manual = true;
+    await putMeal(m); await load(); openEdit(m.id);
+  };
   app.querySelectorAll('.meal').forEach((el) => (el.onclick = () => openEdit(el.dataset.id)));
   app.querySelectorAll('.meal .pic[data-ph]').forEach(async (el) => { const u = await photoUrl(el.dataset.ph); if (u) el.innerHTML = `<img src="${u}" alt="">`; });
 }
@@ -229,7 +225,7 @@ function mealRow(m) {
   return `<div class="meal" data-id="${m.id}">
     <div class="pic" ${m.photos[0] ? `data-ph="${m.photos[0]}"` : ''}></div>
     <div class="info">
-      <div class="t1"><b>${SLOT[m.slot]}</b> ${hm(m.start)}${m.end ? '–' + hm(m.end) : ''}${dur != null ? ` · ${dur} 分钟` : ' · <span style="color:var(--stop)">没点吃完</span>'}
+      <div class="t1"><b>${SLOT[slotOf(m)]}</b> ${hm(m.start)}${dur != null ? ` · 用时 ${dur} 分钟` : ''}
         ${m.test ? `<span class="tag test">测试${m.group ? ' ' + esc(m.group) : ''}</span>` : ''}${m.updatedAt > t ? '<span class="tag new">未导出</span>' : ''}</div>
       <div class="t2 ${m.text ? '' : 'empty'}">${m.text ? esc(m.text) : '还没写吃了什么'}</div>
     </div></div>`;
@@ -248,27 +244,46 @@ async function fillThumbs(box, m, removable) {
     box.querySelectorAll('[data-del]').forEach((x) => (x.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm('删掉这张照片？')) return;
+      await flushSave();
       m.photos = m.photos.filter((p) => p !== x.dataset.del);
-      await delPhoto(x.dataset.del); await putMeal(m); await load(); openEdit(m.id);
+      await delPhoto(x.dataset.del); await putMeal(m); await load(); refreshSheetPhotos(m);
     }));
   }
 }
 
-// ---------- 编辑 ----------
-function closeSheet() { st.editing = null; document.querySelector('.sheet-bg')?.remove(); }
+// ---------- 编辑（自动保存） ----------
+let saveTimer = null, saveFn = null;
+async function flushSave() { clearTimeout(saveTimer); if (saveFn) { const f = saveFn; saveFn = null; await f(); } }
+function closeSheet() { flushSave(); st.editing = null; document.querySelector('.sheet-bg')?.remove(); }
+function refreshSheetPhotos(m) { const box = $('#eThumbs'); if (box && m) fillThumbs(box, m, true); }
 function openEdit(id) {
   const m = st.meals.find((x) => x.id === id);
   if (!m) return;
-  closeSheet();
+  document.querySelector('.sheet-bg')?.remove();
   st.editing = id;
+  // 新加的一顿（还没写内容、没标测试餐）：列出最近 30 天的测试餐当模板，同组同内容的只留最新一顿
+  const tpls = [];
+  if (!m.text && !m.test) {
+    const since = localIso(new Date(Date.now() - 30 * 864e5));
+    const seen = new Set();
+    for (const x of st.meals) {
+      if (x.id === m.id || x.deleted || !x.test || x.start < since) continue;
+      const k = (x.group || '') + '|' + (x.text || '');
+      if (seen.has(k)) continue;
+      seen.add(k); tpls.push(x);
+      if (tpls.length >= 4) break;
+    }
+  }
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
   bg.innerHTML = `<div class="sheet">
-    <div class="bar"><h3>编辑这一顿</h3><button class="primary" id="eSave">保存</button></div>
+    <div class="bar"><h3>这一顿</h3><span class="help" id="eStatus">改动会自动保存</span><button class="primary" id="eDone">完成</button></div>
     <div class="thumbs" id="eThumbs"></div>
+    ${tpls.length ? `<div class="tpl" id="eTpl"><div class="help">照最近的测试餐填（点一下填进来，还能再改）：</div>
+      ${tpls.map((t, i) => `<button class="chip" data-tpl="${i}"><b>${esc(t.group || '测试餐')}</b>${t.subject ? ' · ' + esc(t.subject) : ''}<span>${esc(t.text || '（没写内容）')}</span></button>`).join('')}</div>` : ''}
     <label class="f">开吃时间</label><input type="datetime-local" step="60" id="eStart" value="${m.start.slice(0, 16)}">
-    <label class="f">吃完时间</label><input type="datetime-local" step="60" id="eEnd" value="${m.end ? m.end.slice(0, 16) : ''}">
-    <p class="help">按钮记的时间精确到秒；这里手改的精确到分钟。吃完时间可以留空。</p>
-    <label class="f">哪一顿</label><select id="eSlot">${Object.entries(SLOT).map(([k, v]) => `<option value="${k}" ${+k === m.slot ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    <label class="f">用时（分钟）</label><input type="number" inputmode="numeric" min="0" max="600" id="eDur" placeholder="可以不填" value="${m.durationMin ?? ''}">
+    <div class="chk"><input type="checkbox" id="eSnack" ${m.snack ? 'checked' : ''}><label for="eSnack">加餐</label></div>
+    <p class="help">不勾就是正餐，按开吃时间自动算：11 点前早餐，11–16 点午餐，16 点以后晚餐。现在算作 <b id="eSlotName">${SLOT[slotOf(m)]}</b>。</p>
     <label class="f">吃了什么</label><textarea id="eText" placeholder="例：牛角包 1、煎蛋 1、豆浆">${esc(m.text)}</textarea>
     <div class="chk"><input type="checkbox" id="eTest" ${m.test ? 'checked' : ''}><label for="eTest">这是测试餐</label></div>
     <div id="eTestBox" ${m.test ? '' : 'hidden'}>
@@ -277,28 +292,50 @@ function openEdit(id) {
       <p class="help">和电脑上表格的「测试餐」「测试对象」两列同一个意思。现在不想填可以空着，回头在电脑上补。</p>
     </div>
     <label class="f">备注</label><textarea id="eNote" placeholder="例：餐前喝了咖啡、睡得少">${esc(m.note)}</textarea>
-    <div class="row" style="margin-top:18px"><button id="eCancel">取消</button><button class="danger" id="eDel">删除这一顿</button></div>
+    <div style="margin-top:18px"><button class="danger" id="eDel" style="width:100%">删除这一顿</button></div>
   </div>`;
   document.body.appendChild(bg);
   fillThumbs($('#eThumbs', bg), m, true);
-  $('#eTest', bg).onchange = (e) => ($('#eTestBox', bg).hidden = !e.target.checked);
-  bg.onclick = (e) => { if (e.target === bg) closeSheet(); };
-  $('#eCancel', bg).onclick = closeSheet;
+  const status = (t) => { const e = $('#eStatus', bg); if (e) e.textContent = t; };
+  const save = async () => {
+    const sv = $('#eStart', bg).value;
+    const dv = $('#eDur', bg).value.trim();
+    const dur = dv === '' ? null : Math.round(Number(dv));
+    if (dv !== '' && !(dur >= 0 && dur <= 600)) { status('用时要填 0–600 的分钟数'); return; }
+    if (sv && sv !== m.start.slice(0, 16)) m.start = sv + ':00'; // 没改到分钟就保留按钮记的秒
+    Object.assign(m, { durationMin: dur, end: null, snack: $('#eSnack', bg).checked, text: $('#eText', bg).value.trim(), test: $('#eTest', bg).checked,
+      group: $('#eGroup', bg).value.trim(), subject: $('#eSubject', bg).value.trim(), note: $('#eNote', bg).value.trim() });
+    await putMeal(m);
+    const sn = $('#eSlotName', bg); if (sn) sn.textContent = SLOT[slotOf(m)];
+    status('已自动保存 ' + localIso().slice(11, 16));
+    render();
+  };
+  const schedule = () => { status('保存中…'); saveFn = save; clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 500); };
+  bg.querySelectorAll('input:not([type=file]), textarea').forEach((el) =>
+    el.addEventListener(el.type === 'checkbox' || el.type === 'datetime-local' ? 'change' : 'input', schedule));
+  $('#eTest', bg).addEventListener('change', (e) => ($('#eTestBox', bg).hidden = !e.target.checked));
+  bg.querySelectorAll('[data-tpl]').forEach((b) => (b.onclick = () => {
+    const t = tpls[+b.dataset.tpl];
+    $('#eText', bg).value = t.text || '';
+    $('#eTest', bg).checked = true; $('#eTestBox', bg).hidden = false;
+    $('#eGroup', bg).value = t.group || '';
+    $('#eSubject', bg).value = t.subject || '';
+    $('#eSnack', bg).checked = !!t.snack;
+    $('#eTpl', bg).remove();
+    schedule();
+    toast('已照「' + (t.group || '测试餐') + '」填好，可以再改');
+  }));
+  bg.addEventListener('click', (e) => { if (e.target === bg) closeSheet(); });
+  $('#eDone', bg).onclick = closeSheet;
   $('#eDel', bg).onclick = async () => {
     if (!confirm('删除这一顿？（导出时会告诉电脑端这一顿删了）')) return;
+    clearTimeout(saveTimer); saveFn = null;
     m.deleted = true; await putMeal(m); closeSheet(); await load(); toast('已删除');
   };
-  $('#eSave', bg).onclick = async () => {
-    const s = $('#eStart', bg).value, e = $('#eEnd', bg).value;
-    if (!s) { toast('开吃时间不能空'); return; }
-    const keepSec = (v, old) => (old && old.slice(0, 16) === v ? old : v + ':00');
-    const ns = keepSec(s, m.start), ne = e ? keepSec(e, m.end) : null;
-    if (ne && ne < ns) { toast('吃完时间早于开吃时间'); return; }
-    Object.assign(m, { start: ns, end: ne, slot: +$('#eSlot', bg).value, text: $('#eText', bg).value.trim(), test: $('#eTest', bg).checked,
-      group: $('#eGroup', bg).value.trim(), subject: $('#eSubject', bg).value.trim(), note: $('#eNote', bg).value.trim() });
-    await putMeal(m); closeSheet(); await load(); toast('已保存');
-  };
 }
+// 切到后台 / 锁屏前把没存的改动存掉
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
+window.addEventListener('pagehide', () => { flushSave(); });
 
 // ---------- 更多 / 说明 ----------
 async function openMore() {
@@ -351,7 +388,7 @@ function renderGate(app) {
 function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (e.hidden = true), 3200); }
 
 // 回到前台时刷新计时和列表（锁屏回来）
-document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !st.editing) load(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 window.__ml = { st, load, allMeals };
 load().catch((e) => { $('#app').innerHTML = `<div class="wrap"><p>打不开本地数据库：${esc(e.message)}</p><p class="help">Safari 无痕模式下不能用。</p></div>`; });

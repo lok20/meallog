@@ -247,16 +247,19 @@ async function fillThumbs(box, m, removable) {
 // ---------- 编辑（自动保存） ----------
 let saveTimer = null, saveFn = null;
 async function flushSave() { clearTimeout(saveTimer); if (saveFn) { const f = saveFn; saveFn = null; await f(); } }
-function closeSheet() { flushSave(); st.editing = null; document.querySelector('.sheet-bg')?.remove(); }
+function closeSheet() {
+  flushSave().then(() => { if (reloadAfterEdit) location.reload(); });
+  st.editing = null; document.querySelector('.sheet-bg')?.remove();
+}
 function refreshSheetPhotos(m) { const box = $('#eThumbs'); if (box && m) fillThumbs(box, m, true); }
 function openEdit(id) {
   const m = st.meals.find((x) => x.id === id);
   if (!m) return;
   document.querySelector('.sheet-bg')?.remove();
   st.editing = id;
-  // 新加的一顿（还没写内容、没标测试餐）：列出最近 30 天的测试餐当模板，同组同内容的只留最新一顿
+  // 勾了「这是测试餐」、还没填测试组时：列出最近 30 天的测试餐当模板，同组同内容的只留最新一顿
   const tpls = [];
-  if (!m.text && !m.test) {
+  if (!m.group) {
     const since = localIso(new Date(Date.now() - 30 * 864e5));
     const seen = new Set();
     for (const x of st.meals) {
@@ -271,8 +274,6 @@ function openEdit(id) {
   bg.innerHTML = `<div class="sheet">
     <div class="bar"><h3>这一顿</h3><span class="help" id="eStatus">改动会自动保存</span><button class="primary" id="eDone">完成</button></div>
     <div class="thumbs" id="eThumbs"></div>
-    ${tpls.length ? `<div class="tpl" id="eTpl"><div class="help">照最近的测试餐填（点一下填进来，还能再改）：</div>
-      ${tpls.map((t, i) => `<button class="chip" data-tpl="${i}"><b>${esc(t.group || '测试餐')}</b>${t.subject ? ' · ' + esc(t.subject) : ''}<span>${esc(t.text || '（没写内容）')}</span></button>`).join('')}</div>` : ''}
     <label class="f">开吃时间</label><input type="datetime-local" step="60" id="eStart" value="${m.start.slice(0, 16)}">
     <label class="f">用时（分钟）</label><input type="number" inputmode="numeric" min="0" max="600" id="eDur" placeholder="可以不填" value="${m.durationMin ?? ''}">
     <div class="chk"><input type="checkbox" id="eSnack" ${m.snack ? 'checked' : ''}><label for="eSnack">加餐</label></div>
@@ -280,6 +281,8 @@ function openEdit(id) {
     <label class="f">吃了什么</label><textarea id="eText" placeholder="例：牛角包 1、煎蛋 1、豆浆">${esc(m.text)}</textarea>
     <div class="chk"><input type="checkbox" id="eTest" ${m.test ? 'checked' : ''}><label for="eTest">这是测试餐</label></div>
     <div id="eTestBox" ${m.test ? '' : 'hidden'}>
+      ${tpls.length ? `<div class="tpl" id="eTpl"><div class="help">可以照最近的测试餐填（点一下填进来，还能再改）：</div>
+        ${tpls.map((t, i) => `<button class="chip" data-tpl="${i}"><b>${esc(t.group || '测试餐')}</b>${t.subject ? ' · ' + esc(t.subject) : ''}<span>${esc(t.text || '（没写内容）')}</span></button>`).join('')}</div>` : ''}
       <label class="f">测试组</label><input id="eGroup" placeholder="例：测试餐17" value="${esc(m.group)}">
       <label class="f">测试对象（这次变的是什么）</label><input id="eSubject" placeholder="例：基准 / 苹果醋 / 餐后快走" value="${esc(m.subject)}">
       <p class="help">和电脑上表格的「测试餐」「测试对象」两列同一个意思。现在不想填可以空着，回头在电脑上补。</p>
@@ -309,8 +312,7 @@ function openEdit(id) {
   $('#eTest', bg).addEventListener('change', (e) => ($('#eTestBox', bg).hidden = !e.target.checked));
   bg.querySelectorAll('[data-tpl]').forEach((b) => (b.onclick = () => {
     const t = tpls[+b.dataset.tpl];
-    $('#eText', bg).value = t.text || '';
-    $('#eTest', bg).checked = true; $('#eTestBox', bg).hidden = false;
+    if (!$('#eText', bg).value.trim()) $('#eText', bg).value = t.text || ''; // 已经写了内容就不覆盖
     $('#eGroup', bg).value = t.group || '';
     $('#eSubject', bg).value = t.subject || '';
     $('#eSnack', bg).checked = !!t.snack;
@@ -368,6 +370,19 @@ function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; 
 // 回到前台时刷新计时和列表（锁屏回来）
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !st.editing) load(); });
 navigator.storage?.persist?.().catch(() => {}); // 请系统把本地数据标成长期保存
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+let reloadAfterEdit = false;
+if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  // 新版本装好接管后自动刷新一次，打开就是最新版（第一次装的时候不刷）
+  navigator.serviceWorker.addEventListener('controllerchange', async () => {
+    if (!hadController) return;
+    if (st.editing) { reloadAfterEdit = true; return; }
+    await flushSave(); location.reload();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => {});
+  });
+}
 window.__ml = { st, load, allMeals };
 load().catch((e) => { $('#app').innerHTML = `<div class="wrap"><p>打不开本地数据库：${esc(e.message)}</p><p class="help">Safari 无痕模式下不能用。</p></div>`; });

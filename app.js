@@ -2,7 +2,6 @@
 // 定期导出成 zip（meals.json + photos/）存到 OneDrive，给电脑上的 MealCurve 读。
 import { makeZip } from './zip.js';
 
-const INVITE_HASH = '99b00d21e1a3bf50c8275bb1c3039cd013bc770f4b1ec69dd99fae8d4af7798d';
 const SLOT = { 1: '早餐', 2: '午餐', 3: '晚餐', 4: '加餐' };
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -188,7 +187,6 @@ async function exportZip(all) {
 // ---------- 渲染 ----------
 function render() {
   const app = $('#app');
-  if (!LS.get('invited')) return renderGate(app);
   const ux = unexported().length;
   const days = {};
   for (const m of st.meals.filter((x) => !x.deleted)) (days[m.start.slice(0, 10)] ??= []).push(m);
@@ -370,25 +368,11 @@ async function openMore() {
   $('#mAll', bg).onclick = () => { bg.remove(); exportZip(true); };
 }
 
-// ---------- 邀请码 ----------
-async function sha256(s) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join(''); }
-function renderGate(app) {
-  app.innerHTML = `<div class="wrap gate"><h1>吃饭记录</h1><p class="help">第一次打开需要邀请码</p>
-    <input id="gCode" autocomplete="off" autocapitalize="characters" placeholder="XXXXX-XXXXX"><button class="primary" id="gGo" style="width:100%">进入</button></div>`;
-  const go = async () => {
-    const raw = $('#gCode').value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const code = raw.slice(0, 5) + '-' + raw.slice(5);
-    if (await sha256('meallog:' + code) === INVITE_HASH) { LS.set('invited', true); navigator.storage?.persist?.(); render(); }
-    else toast('邀请码不对');
-  };
-  $('#gGo').onclick = go;
-  $('#gCode').onkeydown = (e) => { if (e.key === 'Enter') go(); };
-}
-
 function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (e.hidden = true), 3200); }
 
 // 回到前台时刷新计时和列表（锁屏回来）
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !st.editing) load(); });
+navigator.storage?.persist?.().catch(() => {}); // 请系统把本地数据标成长期保存
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 window.__ml = { st, load, allMeals };
 load().catch((e) => { $('#app').innerHTML = `<div class="wrap"><p>打不开本地数据库：${esc(e.message)}</p><p class="help">Safari 无痕模式下不能用。</p></div>`; });

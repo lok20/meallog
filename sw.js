@@ -1,5 +1,5 @@
 // 离线缓存：app 外壳文件全部缓存，没网也能打开。改了文件要把 VERSION 加一。
-const VERSION = 'meallog-v2';
+const VERSION = 'meallog-v3';
 const FILES = ['./', 'index.html', 'app.js', 'zip.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

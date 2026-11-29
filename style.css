@@ -74,8 +74,6 @@ label.f { display: block; margin: 12px 0 4px; font-size: 13px; color: var(--text
 .sheet h3 { margin: 0; font-size: 17px; }
 .chk { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .chk input { width: 22px; height: 22px; }
-.gate { text-align: center; padding-top: 18vh; }
-.gate input { text-align: center; font-size: 20px; letter-spacing: 2px; text-transform: uppercase; margin: 16px 0; }
 .toast { position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 20px); transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 40; max-width: 90vw; }
 .empty-list { text-align: center; color: var(--muted); padding: 30px 0; font-size: 14px; }
 .foot { text-align: center; margin-top: 22px; }

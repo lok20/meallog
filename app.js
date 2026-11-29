@@ -194,7 +194,7 @@ function render() {
     <div class="top"><h1>吃饭记录</h1>
       <button class="badge ${ux ? '' : 'ok'}" id="bExport">${ux ? `${ux} 顿没导出 · 导出` : '都已导出'}</button></div>
     <button class="big go" id="bStart" style="margin-top:8px">开吃<small>拍一张照就记下这一顿（时间按点按钮那一刻）</small></button>
-    <div class="row" style="margin-top:8px"><button id="bStartNoPh">开吃（不拍照）</button><button id="bManual">补记一顿</button></div>
+    <button id="bStartNoPh" style="width:100%;margin-top:8px">开吃（不拍照）</button>
     ${Object.keys(days).length ? Object.entries(days).map(([d, ms]) => `<div class="day">${dayLabel(d)}</div>${ms.map(mealRow).join('')}`).join('')
       : '<div class="empty-list">还没有记录。吃饭前点上面的「开吃」。</div>'}
     <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button></div>
@@ -203,11 +203,6 @@ function render() {
   $('#bMore').onclick = openMore;
   $('#bStart').onclick = () => startMeal(true);
   $('#bStartNoPh').onclick = () => startMeal(false);
-  $('#bManual').onclick = async () => {
-    const m = newMeal(localIso().slice(0, 14) + '00:00');
-    m.manual = true;
-    await putMeal(m); await load(); openEdit(m.id);
-  };
   app.querySelectorAll('.meal').forEach((el) => (el.onclick = () => openEdit(el.dataset.id)));
   app.querySelectorAll('.meal .pic[data-ph]').forEach(async (el) => { const u = await photoUrl(el.dataset.ph); if (u) el.innerHTML = `<img src="${u}" alt="">`; });
 }

@@ -104,24 +104,33 @@ async function onFiles(files) {
   let id = st.pendingPhotoFor;
   st.pendingPhotoFor = null;
   if (!id || !files.length) return; // 退出相机没拍：不记
-  let m;
+  let m, created = false;
   if (id === NEW) { // 开吃时间 = 点「开吃」那一刻
     m = newMeal(st.pendingStart || localIso());
-    await putMeal(m);
-    id = m.id;
+    try { await putMeal(m); } catch (e) { toast('没存上：' + (e?.message || e) + '（手机空间不够？）'); return; }
+    id = m.id; created = true;
   } else {
     m = (await allMeals()).find((x) => x.id === id);
   }
   if (!m) return;
   toast('正在保存照片…');
-  for (const f of files) {
-    const blob = await shrink(f);
-    const pid = uid();
-    await putPhoto({ id: pid, mealId: id, blob, takenAt: localIso(f.lastModified ? new Date(f.lastModified) : new Date()), type: 'image/jpeg' });
-    m.photos.push(pid);
+  try {
+    for (const f of files) {
+      const blob = await shrink(f);
+      const pid = uid();
+      await putPhoto({ id: pid, mealId: id, blob, takenAt: localIso(f.lastModified ? new Date(f.lastModified) : new Date()), type: 'image/jpeg' });
+      m.photos.push(pid);
+    }
+    await putMeal(m);
+    toast(files.length > 1 ? `存了 ${files.length} 张` : '照片已存');
+  } catch (e) {
+    // 多半是手机空间不够。刚为这张照片新建的空记录删掉，免得留一条没照片的
+    if (created && !m.photos.length) { try { m.deleted = true; await putMeal(m); } catch { /* 也写不进去就算了 */ } }
+    else if (m.photos.length) { try { await putMeal(m); } catch { /* 同上 */ } }
+    toast('照片没存上：' + (e?.message || e) + '（手机空间不够？）');
+    await load();
+    return;
   }
-  await putMeal(m);
-  toast(files.length > 1 ? `存了 ${files.length} 张` : '照片已存');
   await load();
   if (st.editing === id) refreshSheetPhotos(st.meals.find((x) => x.id === id));
   else openEdit(id);
@@ -186,7 +195,11 @@ function bindLongPress(el, fn) {
   const clear = () => { clearTimeout(t); t = null; };
   el.addEventListener('pointerdown', (e) => {
     x0 = e.clientX; y0 = e.clientY; clear();
-    t = setTimeout(() => { t = null; el.dataset.lp = '1'; navigator.vibrate?.(15); fn(); }, 500);
+    delete el.dataset.lp; // 有的手机长按松手后不再发 click，标记不能留到下一次点
+    t = setTimeout(() => {
+      t = null; el.dataset.lp = '1'; navigator.vibrate?.(15); fn();
+      setTimeout(() => delete el.dataset.lp, 800);
+    }, 500);
   });
   el.addEventListener('pointermove', (e) => { if (t && Math.hypot(e.clientX - x0, e.clientY - y0) > 10) clear(); });
   ['pointerup', 'pointercancel', 'pointerleave'].forEach((n) => el.addEventListener(n, clear));
@@ -216,15 +229,24 @@ async function exportZip(all) {
   const blob = makeZip(files);
   const fname = `meallog_${localIso().replace(/[-:]/g, '').replace('T', '_')}.zip`;
   const file = new File([blob], fname, { type: 'application/zip' });
-  const markDone = () => { LS.set('lastExport', Date.now()); LS.set('lastExportName', fname); render(); };
+  const tMark = Date.now(); // 打包那一刻；之后再改的餐下次还会导出
+  const markDone = () => { LS.set('lastExport', tMark); LS.set('lastExportName', fname); render(); };
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file], title: fname });
-      markDone();
-      toast('已导出。记得选「存储到文件」→ OneDrive 的 MealLog 文件夹');
-    } catch (e) {
-      if (e.name !== 'AbortError') toast('导出失败：' + e.message);
-    }
+    const share = async () => {
+      try {
+        await navigator.share({ files: [file], title: fname });
+        // 分享菜单里点了任何一项都会走到这里（包括「拷贝」），所以问一句再标记
+        if (confirm('存进 OneDrive 的 MealLog 文件夹了吗？\n\n点「好」：标成已导出。\n点「取消」：不标，下次「导出」还会带上这些。')) {
+          markDone(); toast('已标成已导出');
+        } else toast('没标记，下次导出还会带上');
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+        // 照片多时打包要好几秒，iPhone 就不认这是你点的，拒绝分享：让你再点一下
+        if (e.name === 'NotAllowedError') askTapToShare(fname, share);
+        else toast('导出失败：' + e.message);
+      }
+    };
+    await share();
   } else {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = fname; a.click();
@@ -232,6 +254,15 @@ async function exportZip(all) {
     markDone();
     toast('已下载 ' + fname);
   }
+}
+
+function askTapToShare(fname, share) {
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet menu"><p class="help" style="margin:0 0 6px">已经打包好：${esc(fname)}</p>
+    <button class="primary" id="tsGo">打开分享菜单</button><button id="tsNo">取消</button></div>`;
+  document.body.appendChild(bg);
+  $('#tsGo', bg).onclick = () => { bg.remove(); share(); };
+  $('#tsNo', bg).onclick = () => bg.remove();
 }
 
 // ---------- 渲染 ----------
@@ -277,7 +308,7 @@ function render() {
 }
 function dayLabel(d) {
   const today = localIso().slice(0, 10);
-  const y = localIso(new Date(Date.now() - 864e5)).slice(0, 10);
+  const n = new Date(); const y = localIso(new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1)).slice(0, 10); // 按日历减一天，夏令时那天也对
   const wk = '日一二三四五六'[parseLocal(d).getDay()];
   return (d === today ? '今天 ' : d === y ? '昨天 ' : '') + `${d.slice(5).replace('-', '/')} 周${wk}`;
 }
@@ -309,8 +340,9 @@ async function fillThumbs(box, m, removable) {
       e.stopPropagation();
       if (!confirm('删掉这张照片？')) return;
       await flushSave();
-      m.photos = m.photos.filter((p) => p !== x.dataset.del);
-      await delPhoto(x.dataset.del); await putMeal(m); await load(); refreshSheetPhotos(m);
+      const cur = st.meals.find((y) => y.id === m.id) || m; // 用最新的那份，别拿旧对象覆盖
+      cur.photos = cur.photos.filter((p) => p !== x.dataset.del);
+      await delPhoto(x.dataset.del); await putMeal(cur); await load(); refreshSheetPhotos(st.meals.find((y) => y.id === m.id));
     }));
   }
 }
@@ -364,17 +396,21 @@ function openEdit(id) {
   document.body.appendChild(bg);
   fillThumbs($('#eThumbs', bg), m, true);
   const status = (t) => { const e = $('#eStatus', bg); if (e) e.textContent = t; };
+  // 编辑框开着时可能加/删了照片（列表会重新读一遍），保存时总用最新那份，不然旧的照片列表会把新照片盖掉
+  const latest = () => st.meals.find((x) => x.id === id) || m;
   const save = async () => {
+    const m = latest();
     const sv = $('#eStart', bg).value;
     const dv = $('#eDur', bg).value.trim();
-    const dur = dv === '' ? null : Math.round(Number(dv));
-    if (dv !== '' && !(dur >= 0 && dur <= 600)) { status('用时要填 0–600 的分钟数'); return; }
+    let dur = dv === '' ? null : Math.round(Number(dv));
+    const badDur = dv !== '' && !(dur >= 0 && dur <= 600);
+    if (badDur) dur = m.durationMin; // 用时填错只是这一项不存，其他照存
     if (sv && sv !== m.start.slice(0, 16)) m.start = sv + ':00'; // 没改到分钟就保留按钮记的秒
     Object.assign(m, { durationMin: dur, end: null, snack: $('#eSnack', bg).checked, text: $('#eText', bg).value.trim(), test: $('#eTest', bg).checked,
       group: $('#eGroup', bg).value.trim(), subject: $('#eSubject', bg).value.trim(), note: $('#eNote', bg).value.trim() });
     await putMeal(m);
     const sn = $('#eSlotName', bg); if (sn) sn.textContent = SLOT[slotOf(m)];
-    status('已自动保存 ' + localIso().slice(11, 16));
+    status(badDur ? '用时要填 0–600 的分钟数（这项没存，其他已存）' : '已自动保存 ' + localIso().slice(11, 16));
     render();
   };
   const schedule = () => { status('保存中…'); saveFn = save; clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 500); };
@@ -396,7 +432,7 @@ function openEdit(id) {
   $('#eDel', bg).onclick = async () => {
     if (!confirm('删除这一顿？（导出时会告诉电脑端这一顿删了）')) return;
     clearTimeout(saveTimer); saveFn = null;
-    m.deleted = true; await putMeal(m); closeSheet(); await load(); toast('已删除');
+    const m = latest(); m.deleted = true; await putMeal(m); closeSheet(); await load(); toast('已删除');
   };
 }
 // 切到后台 / 锁屏前把没存的改动存掉

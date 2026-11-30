@@ -95,10 +95,23 @@ async function saveToAlbum(m, btn) {
     else if (e.name !== 'AbortError') toast('没存上：' + e.message);
   }
 }
+const canShareFiles = () => !!(navigator.canShare && navigator.canShare({ files: [new File([''], 'x.jpg', { type: 'image/jpeg' })] }));
+// 拍完马上弹分享菜单（要在相机返回的那一刻、任何 await 之前调用，手机才可能放行）
+const shareNow = (files) => navigator.share({ files }).then(() => 'ok',
+  (e) => (e.name === 'AbortError' ? 'abort' : e.name === 'NotAllowedError' ? 'denied' : 'error'));
+const markSaved = async (pids) => { for (const pid of pids) { const p = await getPhoto(pid); if (p) await putPhoto({ ...p, savedAt: Date.now() }); } };
+// 手机不让自动弹时：盖一层只有一个大按钮的确认，点一下就弹分享菜单
+function askSaveAlbum(id) {
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet menu"><p class="help" style="margin:0 0 6px">照片已存进 app。要不要也存一份到手机相册？</p>
+    <button class="primary" id="saGo">存到手机相册<small>弹出菜单后点「存储图像」</small></button><button id="saNo">不用</button></div>`;
+  document.body.appendChild(bg);
+  $('#saNo', bg).onclick = () => bg.remove();
+  $('#saGo', bg).onclick = () => { bg.remove(); const m = st.meals.find((x) => x.id === id); if (m) saveToAlbum(m, $('#eAlbum')); };
+}
 async function updateAlbumBtn(m, btn) {
   if (!btn) return;
-  const canShare = navigator.canShare && navigator.canShare({ files: [new File([''], 'x.jpg', { type: 'image/jpeg' })] });
-  if (!m.photos.length || !canShare) { btn.hidden = true; return; }
+  if (!m.photos.length || !canShareFiles()) { btn.hidden = true; return; }
   const recs = (await Promise.all(m.photos.map(getPhoto))).filter(Boolean);
   const n = recs.filter((p) => !p.savedAt).length;
   btn.hidden = false;
@@ -128,10 +141,13 @@ function askPhoto(mealId, album = false) {
   inp.value = '';
   inp.click(); // 必须在点击事件里同步调用，iOS 才会打开相机
 }
-async function onFiles(files) {
+async function onFiles(files, fromCam = false) {
   let id = st.pendingPhotoFor;
   st.pendingPhotoFor = null;
   if (!id || !files.length) return; // 退出相机没拍：不记
+  // 相机拍的才存相册（从相册选的本来就在相册里）；必须在下面第一个 await 之前调用
+  const album = fromCam && canShareFiles() ? shareNow(files) : null;
+  const newPids = [];
   let m, created = false;
   if (id === NEW) { // 开吃时间 = 点「开吃」那一刻
     m = newMeal(st.pendingStart || localIso());
@@ -147,7 +163,7 @@ async function onFiles(files) {
       const blob = await shrink(f);
       const pid = uid();
       await putPhoto({ id: pid, mealId: id, blob, takenAt: localIso(f.lastModified ? new Date(f.lastModified) : new Date()), type: 'image/jpeg' });
-      m.photos.push(pid);
+      m.photos.push(pid); newPids.push(pid);
       origFiles.set(pid, f); // 原图留在内存里，存相册时用原图（app 里存的是压缩过的）
     }
     await putMeal(m);
@@ -163,8 +179,13 @@ async function onFiles(files) {
   await load();
   if (st.editing === id) refreshSheetPhotos(st.meals.find((x) => x.id === id));
   else openEdit(id);
+  if (album) {
+    const r = await album;
+    if (r === 'ok') { await markSaved(newPids); const mm = st.meals.find((x) => x.id === id); if (mm && st.editing === id) updateAlbumBtn(mm, $('#eAlbum')); }
+    else if (r === 'denied' && st.editing === id) askSaveAlbum(id);
+  }
 }
-$('#camIn').addEventListener('change', (e) => onFiles([...e.target.files]));
+$('#camIn').addEventListener('change', (e) => onFiles([...e.target.files], true));
 $('#camIn').addEventListener('cancel', () => { st.pendingPhotoFor = null; });
 $('#albumIn').addEventListener('change', (e) => onFiles([...e.target.files]));
 

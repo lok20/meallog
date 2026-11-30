@@ -86,7 +86,7 @@ async function photoUrl(id) {
 }
 
 // ---------- 状态 ----------
-const st = { meals: [], editing: null, pendingPhotoFor: null, pendingStart: null };
+const st = { meals: [], editing: null, pendingPhotoFor: null, pendingStart: null, sel: null }; // sel：多选模式下选中的 id
 const NEW = '__new__'; // 点了「开吃」、相机还开着：拍了照才真正记这一顿
 const unexported = () => { const t = LS.get('lastExport') || 0; return st.meals.filter((m) => m.updatedAt > t && !(m.deleted && m.createdAt > t)); };
 
@@ -143,6 +143,56 @@ async function startMeal(withPhoto) {
   openEdit(m.id);
 }
 
+// 复制一顿：吃的东西一样（内容、加餐、测试餐信息），开吃时间换成现在；照片、用时、备注不带（那是那一顿自己的）
+async function copyMeal(id) {
+  const src = st.meals.find((x) => x.id === id);
+  if (!src) return;
+  const m = newMeal(localIso());
+  Object.assign(m, { text: src.text, snack: src.snack, test: src.test, group: src.group, subject: src.subject });
+  await putMeal(m);
+  await load();
+  toast('已复制成新的一顿，时间是现在');
+  openEdit(m.id);
+}
+async function deleteSelected() {
+  const ids = [...(st.sel || [])];
+  if (!ids.length) return;
+  if (!confirm(`删除选中的 ${ids.length} 顿？（导出时会告诉电脑端这些删了）`)) return;
+  for (const id of ids) { const m = st.meals.find((x) => x.id === id); if (m) { m.deleted = true; await putMeal(m); } }
+  st.sel = null;
+  await load();
+  toast(`已删除 ${ids.length} 顿`);
+}
+// 长按卡片弹出的菜单
+function openCardMenu(id) {
+  const m = st.meals.find((x) => x.id === id);
+  if (!m) return;
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet menu">
+    <p class="help" style="margin:0 0 10px">${SLOT[slotOf(m)]} ${hm(m.start)} · ${m.text ? esc(m.text) : '还没写吃了什么'}</p>
+    <button class="primary" id="cCopy">复制成新的一顿<small>内容一样，开吃时间是现在</small></button>
+    <button id="cSel">多选（可批量删除）</button>
+    <button id="cCancel">取消</button></div>`;
+  document.body.appendChild(bg);
+  const close = () => bg.remove();
+  bg.onclick = (e) => { if (e.target === bg) close(); };
+  $('#cCancel', bg).onclick = close;
+  $('#cCopy', bg).onclick = () => { close(); copyMeal(id); };
+  $('#cSel', bg).onclick = () => { close(); st.sel = new Set([id]); render(); };
+}
+// 长按 0.5 秒（手指不动）算长按；滑动列表不算
+function bindLongPress(el, fn) {
+  let t = null, x0 = 0, y0 = 0;
+  const clear = () => { clearTimeout(t); t = null; };
+  el.addEventListener('pointerdown', (e) => {
+    x0 = e.clientX; y0 = e.clientY; clear();
+    t = setTimeout(() => { t = null; el.dataset.lp = '1'; navigator.vibrate?.(15); fn(); }, 500);
+  });
+  el.addEventListener('pointermove', (e) => { if (t && Math.hypot(e.clientX - x0, e.clientY - y0) > 10) clear(); });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((n) => el.addEventListener(n, clear));
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
 // ---------- 导出 ----------
 async function exportZip(all) {
   const t0 = LS.get('lastExport') || 0;
@@ -189,21 +239,40 @@ function render() {
   const app = $('#app');
   const ux = unexported().length;
   const days = {};
-  for (const m of st.meals.filter((x) => !x.deleted)) (days[m.start.slice(0, 10)] ??= []).push(m);
-  app.innerHTML = `<div class="wrap">
-    <div class="top"><h1>吃饭记录</h1>
+  const live = st.meals.filter((x) => !x.deleted);
+  for (const m of live) (days[m.start.slice(0, 10)] ??= []).push(m);
+  const sel = st.sel;
+  const head = sel ? `<div class="selbar"><button id="sCancel">取消</button><b>已选 ${sel.size} 顿</b>
+      <button id="sAll">${sel.size === live.length && live.length ? '全不选' : '全选'}</button><button class="danger" id="sDel" ${sel.size ? '' : 'disabled'}>删除</button></div>`
+    : `<div class="top"><h1>吃饭记录</h1>
       <button class="badge ${ux ? '' : 'ok'}" id="bExport">${ux ? `${ux} 顿没导出 · 导出` : '都已导出'}</button></div>
     <button class="big go" id="bStart" style="margin-top:8px">开吃<small>拍一张照就记下这一顿（时间按点按钮那一刻）</small></button>
-    <button id="bStartNoPh" style="width:100%;margin-top:8px">开吃（不拍照）</button>
+    <button id="bStartNoPh" style="width:100%;margin-top:8px">开吃（不拍照）</button>`;
+  app.innerHTML = `<div class="wrap ${sel ? 'selecting' : ''}">
+    ${head}
     ${Object.keys(days).length ? Object.entries(days).map(([d, ms]) => `<div class="day">${dayLabel(d)}</div>${ms.map(mealRow).join('')}`).join('')
       : '<div class="empty-list">还没有记录。吃饭前点上面的「开吃」。</div>'}
-    <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button></div>
+    ${sel ? '' : `<p class="help" style="text-align:center;margin-top:14px">长按一顿可以复制或多选删除</p>
+    <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button></div>`}
   </div>`;
-  $('#bExport').onclick = () => exportZip(false);
-  $('#bMore').onclick = openMore;
-  $('#bStart').onclick = () => startMeal(true);
-  $('#bStartNoPh').onclick = () => startMeal(false);
-  app.querySelectorAll('.meal').forEach((el) => (el.onclick = () => openEdit(el.dataset.id)));
+  if (sel) {
+    $('#sCancel').onclick = () => { st.sel = null; render(); };
+    $('#sAll').onclick = () => { st.sel = sel.size === live.length ? new Set() : new Set(live.map((m) => m.id)); render(); };
+    $('#sDel').onclick = deleteSelected;
+  } else {
+    $('#bExport').onclick = () => exportZip(false);
+    $('#bMore').onclick = openMore;
+    $('#bStart').onclick = () => startMeal(true);
+    $('#bStartNoPh').onclick = () => startMeal(false);
+  }
+  app.querySelectorAll('.meal').forEach((el) => {
+    const id = el.dataset.id;
+    el.onclick = () => {
+      if (el.dataset.lp) { delete el.dataset.lp; return; } // 长按松手后的那次点击不算
+      if (st.sel) { st.sel.has(id) ? st.sel.delete(id) : st.sel.add(id); render(); } else openEdit(id);
+    };
+    bindLongPress(el, () => { if (st.sel) { st.sel.add(id); render(); } else openCardMenu(id); });
+  });
   app.querySelectorAll('.meal .pic[data-ph]').forEach(async (el) => { const u = await photoUrl(el.dataset.ph); if (u) el.innerHTML = `<img src="${u}" alt="">`; });
 }
 function dayLabel(d) {
@@ -215,7 +284,9 @@ function dayLabel(d) {
 function mealRow(m) {
   const t = LS.get('lastExport') || 0;
   const dur = durMin(m);
-  return `<div class="meal" data-id="${m.id}">
+  const on = st.sel?.has(m.id);
+  return `<div class="meal ${on ? 'on' : ''}" data-id="${m.id}">
+    ${st.sel ? `<span class="tick">${on ? '✓' : ''}</span>` : ''}
     <div class="pic" ${m.photos[0] ? `data-ph="${m.photos[0]}"` : ''}></div>
     <div class="info">
       <div class="t1"><b>${SLOT[slotOf(m)]}</b> ${hm(m.start)}${dur != null ? ` · 用时 ${dur} 分钟` : ''}

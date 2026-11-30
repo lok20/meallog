@@ -81,3 +81,12 @@ label.f { display: block; margin: 12px 0 4px; font-size: 13px; color: var(--text
 .chip { display: block; width: 100%; text-align: left; margin-top: 6px; padding: 8px 10px; border-radius: 10px; background: var(--surface); }
 .chip span { display: block; font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar .help { flex: 1; text-align: center; margin: 0 8px; }
+.meal { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.meal.on { border-color: var(--accent); background: var(--surface-2); }
+.tick { width: 24px; height: 24px; flex: none; border-radius: 12px; border: 2px solid var(--line); display: flex; align-items: center; justify-content: center; font-size: 14px; color: #fff; }
+.meal.on .tick { background: var(--accent); border-color: var(--accent); }
+.selbar { display: flex; align-items: center; gap: 8px; padding: 12px 0 8px; position: sticky; top: 0; background: var(--bg); z-index: 5; }
+.selbar b { flex: 1; text-align: center; }
+button:disabled { opacity: .4; }
+.sheet.menu button { display: block; width: 100%; margin-top: 8px; padding: 13px; }
+.sheet.menu button small { display: block; font-size: 12px; opacity: .85; }

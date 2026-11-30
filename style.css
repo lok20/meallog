@@ -91,3 +91,4 @@ button:disabled { opacity: .4; }
 .sheet.menu button { display: block; width: 100%; margin-top: 8px; padding: 13px; }
 .sheet.menu button small { display: block; font-size: 12px; opacity: .85; }
 .foot .ver { margin-top: 6px; }
+button.album { width: 100%; margin: 2px 0 4px; }

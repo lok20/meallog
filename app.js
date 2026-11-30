@@ -77,6 +77,34 @@ async function shrink(file) {
   } catch { return file; } finally { URL.revokeObjectURL(url); }
 }
 const urlCache = new Map();
+const origFiles = new Map(); // 这次打开 app 拍的原图；关掉 app 后就只剩压缩版
+// 网页 app 没法直接写相册：只能弹出分享菜单，你点「存储图像」
+async function saveToAlbum(m, btn) {
+  const recs = (await Promise.all(m.photos.map(getPhoto))).filter(Boolean);
+  const todo = recs.filter((p) => !p.savedAt);
+  const pick = todo.length ? todo : recs;
+  const files = pick.map((p) => origFiles.get(p.id) || new File([p.blob], `${p.id}.jpg`, { type: 'image/jpeg' }));
+  if (!files.length) return;
+  try {
+    await navigator.share({ files });
+    for (const p of pick) await putPhoto({ ...p, savedAt: Date.now() });
+    toast('在分享菜单里点了「存储图像」就进相册了');
+    updateAlbumBtn(m, btn);
+  } catch (e) {
+    if (e.name === 'NotAllowedError') toast('手机没让弹出来，再点一次');
+    else if (e.name !== 'AbortError') toast('没存上：' + e.message);
+  }
+}
+async function updateAlbumBtn(m, btn) {
+  if (!btn) return;
+  const canShare = navigator.canShare && navigator.canShare({ files: [new File([''], 'x.jpg', { type: 'image/jpeg' })] });
+  if (!m.photos.length || !canShare) { btn.hidden = true; return; }
+  const recs = (await Promise.all(m.photos.map(getPhoto))).filter(Boolean);
+  const n = recs.filter((p) => !p.savedAt).length;
+  btn.hidden = false;
+  btn.className = n ? 'primary album' : 'album';
+  btn.textContent = n ? `存到手机相册（${n} 张还没存）` : '再存一次到相册（都存过了）';
+}
 async function photoUrl(id) {
   if (urlCache.has(id)) return urlCache.get(id);
   const p = await getPhoto(id);
@@ -120,6 +148,7 @@ async function onFiles(files) {
       const pid = uid();
       await putPhoto({ id: pid, mealId: id, blob, takenAt: localIso(f.lastModified ? new Date(f.lastModified) : new Date()), type: 'image/jpeg' });
       m.photos.push(pid);
+      origFiles.set(pid, f); // 原图留在内存里，存相册时用原图（app 里存的是压缩过的）
     }
     await putMeal(m);
     toast(files.length > 1 ? `存了 ${files.length} 张` : '照片已存');
@@ -354,7 +383,7 @@ function closeSheet() {
   flushSave().then(() => { if (reloadAfterEdit) location.reload(); });
   st.editing = null; document.querySelector('.sheet-bg')?.remove();
 }
-function refreshSheetPhotos(m) { const box = $('#eThumbs'); if (box && m) fillThumbs(box, m, true); }
+function refreshSheetPhotos(m) { const box = $('#eThumbs'); if (box && m) { fillThumbs(box, m, true); updateAlbumBtn(m, $('#eAlbum')); } }
 function openEdit(id) {
   const m = st.meals.find((x) => x.id === id);
   if (!m) return;
@@ -377,6 +406,7 @@ function openEdit(id) {
   bg.innerHTML = `<div class="sheet">
     <div class="bar"><h3>这一顿</h3><span class="help" id="eStatus">改动会自动保存</span><button class="primary" id="eDone">完成</button></div>
     <div class="thumbs" id="eThumbs"></div>
+    <button id="eAlbum" hidden></button>
     <label class="f">开吃时间</label><input type="datetime-local" step="60" id="eStart" value="${m.start.slice(0, 16)}">
     <label class="f">用时（分钟）</label><input type="number" inputmode="numeric" min="0" max="600" id="eDur" placeholder="可以不填" value="${m.durationMin ?? ''}">
     <div class="chk"><input type="checkbox" id="eSnack" ${m.snack ? 'checked' : ''}><label for="eSnack">加餐</label></div>
@@ -395,6 +425,8 @@ function openEdit(id) {
   </div>`;
   document.body.appendChild(bg);
   fillThumbs($('#eThumbs', bg), m, true);
+  updateAlbumBtn(m, $('#eAlbum', bg));
+  $('#eAlbum', bg).onclick = (e) => saveToAlbum(st.meals.find((x) => x.id === id) || m, e.currentTarget);
   const status = (t) => { const e = $('#eStatus', bg); if (e) e.textContent = t; };
   // 编辑框开着时可能加/删了照片（列表会重新读一遍），保存时总用最新那份，不然旧的照片列表会把新照片盖掉
   const latest = () => st.meals.find((x) => x.id === id) || m;

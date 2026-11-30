@@ -63,6 +63,7 @@ const putMeal = (m) => { normalize(m); m.updatedAt = Date.now(); return tx('meal
 const getPhoto = (id) => tx('photos', 'readonly', (s) => req(s.get(id)));
 const putPhoto = (p) => tx('photos', 'readwrite', (s) => s.put(p));
 const delPhoto = (id) => tx('photos', 'readwrite', (s) => s.delete(id));
+const delMealHard = (id) => tx('meals', 'readwrite', (s) => s.delete(id)); // 只给「取消」刚新建、还没导出过的餐用
 
 // ---------- 照片：压到长边 1600px 的 JPEG，省手机空间 ----------
 async function shrink(file) {
@@ -79,7 +80,13 @@ async function shrink(file) {
 const urlCache = new Map();
 const origFiles = new Map(); // 这次打开 app 拍的原图；关掉 app 后就只剩压缩版
 // 网页 app 没法直接写相册：只能弹出分享菜单，你点「存储图像」
+let sharing = false; // iPhone 同一时间只能开一个分享菜单，连点会报 share is already in progress
 async function saveToAlbum(m, btn) {
+  if (sharing) return;
+  sharing = true;
+  try { await saveToAlbum1(m, btn); } finally { sharing = false; }
+}
+async function saveToAlbum1(m, btn) {
   const recs = (await Promise.all(m.photos.map(getPhoto))).filter(Boolean);
   const todo = recs.filter((p) => !p.savedAt);
   const pick = todo.length ? todo : recs;
@@ -173,7 +180,7 @@ async function onFiles(files, fromCam = false) {
   }
   await load();
   if (st.editing === id) refreshSheetPhotos(st.meals.find((x) => x.id === id));
-  else openEdit(id);
+  else openEdit(id, created);
   if (askAlbum && st.editing === id) askSaveAlbum(id);
 }
 $('#camIn').addEventListener('change', (e) => onFiles([...e.target.files], true));
@@ -190,7 +197,7 @@ async function startMeal(withPhoto) {
   const m = newMeal(localIso());
   await putMeal(m);
   await load();
-  openEdit(m.id);
+  openEdit(m.id, true);
 }
 
 // 复制一顿：吃的东西一样（内容、加餐、测试餐信息），开吃时间换成现在；照片、用时、备注不带（那是那一顿自己的）
@@ -202,7 +209,7 @@ async function copyMeal(id) {
   await putMeal(m);
   await load();
   toast('已复制成新的一顿，时间是现在');
-  openEdit(m.id);
+  openEdit(m.id, true);
 }
 async function deleteSelected() {
   const ids = [...(st.sel || [])];
@@ -396,7 +403,7 @@ function closeSheet() {
   st.editing = null; document.querySelector('.sheet-bg')?.remove();
 }
 function refreshSheetPhotos(m) { const box = $('#eThumbs'); if (box && m) { fillThumbs(box, m, true); updateAlbumBtn(m, $('#eAlbum')); } }
-function openEdit(id) {
+function openEdit(id, isNew = false) { // isNew：刚新建的这一顿，「完成」旁边多一个「取消」= 不记
   const m = st.meals.find((x) => x.id === id);
   if (!m) return;
   document.querySelector('.sheet-bg')?.remove();
@@ -416,7 +423,7 @@ function openEdit(id) {
   }
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
   bg.innerHTML = `<div class="sheet">
-    <div class="bar"><h3>这一顿</h3><span class="help" id="eStatus">改动会自动保存</span><button class="primary" id="eDone">完成</button></div>
+    <div class="bar"><h3>这一顿</h3><span class="help" id="eStatus">改动会自动保存</span>${isNew ? '<button id="eCancel">取消</button>' : ''}<button class="primary" id="eDone">完成</button></div>
     <div class="thumbs" id="eThumbs"></div>
     <button id="eAlbum" hidden></button>
     <label class="f">开吃时间</label><input type="datetime-local" step="60" id="eStart" value="${m.start.slice(0, 16)}">
@@ -473,6 +480,17 @@ function openEdit(id) {
   }));
   bg.addEventListener('click', (e) => { if (e.target === bg) closeSheet(); });
   $('#eDone', bg).onclick = closeSheet;
+  if (isNew) $('#eCancel', bg).onclick = async () => {
+    const cur = latest();
+    const typed = $('#eText', bg).value.trim() || $('#eNote', bg).value.trim();
+    if (typed && !confirm('不记这一顿？写的内容和照片都不留。')) return;
+    clearTimeout(saveTimer); saveFn = null; // 没存的改动直接丢掉
+    st.editing = null; bg.remove();
+    for (const pid of cur.photos) await delPhoto(pid);
+    await delMealHard(cur.id);
+    await load();
+    toast('已取消，这一顿没记');
+  };
   $('#eDel', bg).onclick = async () => {
     if (!confirm('删除这一顿？（导出时会告诉电脑端这一顿删了）')) return;
     clearTimeout(saveTimer); saveFn = null;

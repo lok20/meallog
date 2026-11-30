@@ -284,7 +284,7 @@ function render() {
     ${Object.keys(days).length ? Object.entries(days).map(([d, ms]) => `<div class="day">${dayLabel(d)}</div>${ms.map(mealRow).join('')}`).join('')
       : '<div class="empty-list">还没有记录。吃饭前点上面的「开吃」。</div>'}
     ${sel ? '' : `<p class="help" style="text-align:center;margin-top:14px">长按一顿可以复制或多选删除</p>
-    <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button></div>`}
+    <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button><div class="help ver">${verText()}</div></div>`}
   </div>`;
   if (sel) {
     $('#sCancel').onclick = () => { st.sel = null; render(); };
@@ -464,6 +464,7 @@ async function openMore() {
       <b>装到主屏幕</b>
       <p class="help">用 Safari 打开这个网址 → 底部「分享」→「添加到主屏幕」。之后从主屏幕图标打开，全屏、没网也能用。</p>
     </div>
+    <p class="help ver" style="text-align:center">${verText()}</p>
   </div>`;
   document.body.appendChild(bg);
   bg.onclick = (e) => { if (e.target === bg) bg.remove(); };
@@ -478,9 +479,23 @@ function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; 
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !st.editing) load(); });
 navigator.storage?.persist?.().catch(() => {}); // 请系统把本地数据标成长期保存
 let reloadAfterEdit = false;
+// 版本号只在 sw.js 的 VERSION 里写一处，界面问 service worker 要
+let appVer = '';
+const verText = () => (appVer ? '版本 ' + appVer : '');
+function askVersion() {
+  const sw = navigator.serviceWorker?.controller;
+  if (sw) sw.postMessage('version');
+  else navigator.serviceWorker?.ready.then((r) => r.active?.postMessage('version')).catch(() => {});
+}
 if ('serviceWorker' in navigator) {
   const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (!e.data?.version) return;
+    appVer = String(e.data.version).replace(/^meallog-/, '');
+    document.querySelectorAll('.ver').forEach((el) => (el.textContent = verText()));
+  });
+  askVersion();
   // 新版本装好接管后自动刷新一次，打开就是最新版（第一次装的时候不刷）
   navigator.serviceWorker.addEventListener('controllerchange', async () => {
     if (!hadController) return;

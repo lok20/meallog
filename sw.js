@@ -1,6 +1,6 @@
 // 离线缓存：有网时总是先拿最新版（打开就是新版本，不用重开、更不用重新加到主屏幕），
 // 没网或网太慢（3 秒）才用缓存。改了文件把 VERSION 加一，旧缓存会被清掉。
-const VERSION = 'meallog-v7';
+const VERSION = 'meallog-v8';
 const FILES = ['./', 'index.html', 'app.js', 'zip.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'no-cache' })))).then(() => self.skipWaiting()));
@@ -25,3 +25,5 @@ self.addEventListener('fetch', (e) => {
     try { return await net; } catch { return new Response('离线，且这个文件还没缓存', { status: 503 }); }
   })());
 });
+// 界面底部显示的版本号从这里要
+self.addEventListener('message', (e) => { if (e.data === 'version') e.source?.postMessage({ version: VERSION }); });

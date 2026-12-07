@@ -23,7 +23,12 @@ const endOf = (start, dur) => (dur == null ? null : localIso(new Date(parseLocal
 // 旧记录（有吃完时间、有「哪一顿」）换算成新字段：用时、加餐；end/slot 由它们推出来，导出时照样带上
 const isEx = (m) => m.kind === 'exercise';
 function normalize(m) {
-  if (isEx(m)) { m.photos ??= []; return m; } // 运动：只有种类、开始、结束（可空）、备注
+  if (isEx(m)) { // 运动：种类、开始时间、时长（分钟，可空=还没记）、备注
+    m.photos ??= [];
+    if (m.durationMin === undefined) m.durationMin = m.end ? Math.round((parseLocal(m.end) - parseLocal(m.start)) / 60000) : null; // v14 记的是结束时间
+    delete m.end;
+    return m;
+  }
   if (m.snack === undefined) m.snack = m.slot === 4;
   m.durationMin = durMin(m);
   m.end = endOf(m.start, m.durationMin);
@@ -203,27 +208,28 @@ async function startMeal(withPhoto) {
 }
 
 // ---------- 运动 ----------
-const EX_TYPES = ['快走', '跑步', '骑车', '力量训练', '游泳', '拉伸 / 瑜伽', '爬楼梯', '球类'];
-const newEx = (start, type) => ({ id: uid(), kind: 'exercise', start, end: null, type, note: '', photos: [], createdAt: Date.now(), deleted: false });
-const exMin = (m) => (m.end ? Math.round((parseLocal(m.end) - parseLocal(m.start)) / 60000) : null);
-// 最近用过的自填种类排在常用种类后面
-function exTypeList() {
-  const seen = new Set(EX_TYPES), extra = [];
-  for (const m of st.meals) if (isEx(m) && !m.deleted && m.type && !seen.has(m.type)) { seen.add(m.type); extra.push(m.type); }
-  return [...EX_TYPES, ...extra.slice(0, 6)];
-}
+// 记的是开始时间 + 时长；导出时顺手算出结束时间给电脑端
+const EX_DEFAULT = ['慢跑', '游泳', '走路', '力量', '深蹲', '比目鱼肌'];
+const exTypeList = () => { const t = LS.get('exTypes'); return Array.isArray(t) ? t : [...EX_DEFAULT]; };
+const saveExTypes = (t) => LS.set('exTypes', t);
+const newEx = (start, type) => ({ id: uid(), kind: 'exercise', start, durationMin: null, type, note: '', photos: [], createdAt: Date.now(), deleted: false });
+const exMin = (m) => m.durationMin ?? null;
+const minsSince = (iso) => Math.max(0, Math.round((Date.now() - parseLocal(iso).getTime()) / 60000));
 // 点「运动」那一刻就是开始时间；选完种类才真正记下
-function openExPicker() {
-  const start = localIso();
+function openExPicker(start = localIso()) {
+  const types = exTypeList();
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
   bg.innerHTML = `<div class="sheet menu">
     <p class="help" style="margin:0 0 4px">开始运动：<b>${hm(start)}</b>（按点「运动」那一刻）。选一种：</p>
-    <div class="exgrid">${exTypeList().map((t) => `<button class="extype" data-t="${esc(t)}">${esc(t)}</button>`).join('')}</div>
-    <div class="row" style="margin-top:8px"><input id="xOther" placeholder="其他，自己写，例：跳绳"><button id="xOtherGo" style="flex:none">开始</button></div>
+    <div class="exgrid">${types.map((t) => `<button class="extype" data-t="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+    ${types.length ? '' : '<p class="help">还没有类别，点下面「管理类别」加。</p>'}
+    <div class="row" style="margin-top:8px"><input id="xOther" placeholder="别的，自己写（会加进类别）"><button id="xOtherGo" style="flex:none">开始</button></div>
+    <button id="xManage">管理类别（增加 / 改名 / 删除）</button>
     <button id="xCancel">取消</button></div>`;
   document.body.appendChild(bg);
   const go = async (type) => {
     type = type.trim(); if (!type) return;
+    const list = exTypeList(); if (!list.includes(type)) saveExTypes([...list, type]);
     bg.remove();
     const m = newEx(start, type);
     await putMeal(m); await load();
@@ -231,18 +237,65 @@ function openExPicker() {
   };
   bg.querySelectorAll('.extype').forEach((b) => (b.onclick = () => go(b.dataset.t)));
   $('#xOtherGo', bg).onclick = () => go($('#xOther', bg).value);
+  $('#xManage', bg).onclick = () => { bg.remove(); openExTypes(() => openExPicker(start)); }; // 管理完回来，开始时间不变
   $('#xCancel', bg).onclick = () => bg.remove();
   bg.onclick = (e) => { if (e.target === bg) bg.remove(); };
 }
-async function endExNow(id) {
+// 管理类别：改名、删除、增加、排序不做。改名 / 删除只影响以后选的，已经记下的运动不变
+function openExTypes(back) {
+  let list = exTypeList();
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  const draw = () => {
+    bg.innerHTML = `<div class="sheet">
+      <div class="bar"><h3>运动类别</h3><button class="primary" id="tDone">完成</button></div>
+      <p class="help">直接改名字就是改名（自动保存）；✕ 删除。只影响以后选的，已经记下的运动不会变。</p>
+      ${list.map((t, i) => `<div class="row trow"><input data-i="${i}" value="${esc(t)}"><button class="danger" data-del="${i}" style="flex:none" aria-label="删除">✕</button></div>`).join('')}
+      <div class="row trow"><input id="tNew" placeholder="新类别，例：跳绳"><button id="tAdd" style="flex:none">增加</button></div>
+      <button class="link" id="tReset" style="margin-top:10px">恢复默认类别</button>
+    </div>`;
+    bg.querySelectorAll('input[data-i]').forEach((inp) => inp.addEventListener('input', () => {
+      const v = inp.value.trim(); if (v) { list[+inp.dataset.i] = v; saveExTypes(list); }
+    }));
+    bg.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => {
+      const t = list[+b.dataset.del];
+      if (!confirm(`删除类别「${t}」？（已经记下的运动不变）`)) return;
+      list.splice(+b.dataset.del, 1); saveExTypes(list); draw();
+    }));
+    const add = () => { const v = $('#tNew', bg).value.trim(); if (!v) return; if (!list.includes(v)) { list.push(v); saveExTypes(list); } draw(); };
+    $('#tAdd', bg).onclick = add;
+    $('#tNew', bg).addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+    $('#tReset', bg).onclick = () => { if (!confirm('恢复成默认的 6 个类别？你加的会去掉。')) return; list = [...EX_DEFAULT]; saveExTypes(list); draw(); };
+    $('#tDone', bg).onclick = () => { list = list.filter(Boolean); saveExTypes([...new Set(list)]); bg.remove(); back?.(); };
+  };
+  draw();
+  document.body.appendChild(bg);
+}
+// 点「结束」：时长先按「现在 − 开始」算好填上，可以马上改
+function openEndEx(id) {
   const m = st.meals.find((x) => x.id === id);
   if (!m) return;
-  const now = localIso();
-  const h = (parseLocal(now) - parseLocal(m.start)) / 3600000;
-  // 隔太久才点，多半是忘了点：让你自己填结束时间
-  if (h > 4) { toast(`已经过了 ${Math.round(h)} 小时，请填实际结束时间`); openEdit(id); return; }
-  m.end = now; await putMeal(m); await load();
-  toast(`${m.type} 结束，${exMin(m)} 分钟`);
+  const guess = minsSince(m.start);
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet menu">
+    <p class="help" style="margin:0 0 6px">${esc(m.type)} · ${hm(m.start)} 开始</p>
+    <label class="f" for="eMin">时长（分钟）</label>
+    <input type="number" inputmode="numeric" min="0" max="600" id="eMin" value="${Math.min(guess, 600)}">
+    ${guess > 240 ? `<p class="help" style="color:var(--warn)">从开始到现在已经 ${Math.round(guess / 60)} 小时，是不是忘了点结束？改成实际时长。</p>` : '<p class="help">按「现在 − 开始时间」算的，不对就直接改。</p>'}
+    <button class="primary" id="eSave">保存</button><button id="eNo">取消</button></div>`;
+  document.body.appendChild(bg);
+  const inp = $('#eMin', bg);
+  setTimeout(() => { inp.focus(); inp.select(); }, 50);
+  const save = async () => {
+    const v = Math.round(Number(inp.value));
+    if (inp.value.trim() === '' || !(v >= 0 && v <= 600)) { toast('时长要填 0–600 的分钟数'); return; }
+    bg.remove();
+    const cur = st.meals.find((x) => x.id === id) || m;
+    cur.durationMin = v; await putMeal(cur); await load();
+    toast(`${cur.type} ${v} 分钟，已存`);
+  };
+  $('#eSave', bg).onclick = save;
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+  $('#eNo', bg).onclick = () => bg.remove();
 }
 
 // 复制一顿：吃的东西一样（内容、加餐、测试餐信息），开吃时间换成现在；照片、用时、备注不带（那是那一顿自己的）
@@ -311,7 +364,7 @@ async function exportZip(all) {
   const files = [];
   const meals = [], exercises = [];
   for (const m of list) {
-    if (isEx(m)) { exercises.push({ id: m.id, type: m.type, start: m.start, end: m.end, durationMin: exMin(m), note: m.note, createdAt: m.createdAt, updatedAt: m.updatedAt, deleted: m.deleted }); continue; }
+    if (isEx(m)) { exercises.push({ id: m.id, type: m.type, start: m.start, durationMin: exMin(m), end: endOf(m.start, exMin(m)), note: m.note, createdAt: m.createdAt, updatedAt: m.updatedAt, deleted: m.deleted }); continue; }
     const ph = [];
     for (const pid of m.photos) {
       const p = await getPhoto(pid);
@@ -393,10 +446,10 @@ function render() {
     $('#bMore').onclick = openMore;
     $('#bStart').onclick = () => startMeal(true);
     $('#bStartNoPh').onclick = () => startMeal(false);
-    $('#bEx').onclick = openExPicker;
+    $('#bEx').onclick = () => openExPicker();
     $('#bUpd').onclick = () => checkUpdate(true);
   }
-  app.querySelectorAll('[data-endex]').forEach((b) => (b.onclick = (e) => { e.stopPropagation(); endExNow(b.dataset.endex); }));
+  app.querySelectorAll('[data-endex]').forEach((b) => (b.onclick = (e) => { e.stopPropagation(); openEndEx(b.dataset.endex); }));
   app.querySelectorAll('.meal').forEach((el) => {
     const id = el.dataset.id;
     el.onclick = () => {
@@ -430,13 +483,13 @@ function exRow(m) {
   const t = LS.get('lastExport') || 0;
   const on = st.sel?.has(m.id);
   const min = exMin(m);
-  const open = !m.end;
+  const open = min == null;
   return `<div class="meal ex ${open ? 'open' : ''} ${on ? 'on' : ''}" data-id="${m.id}">
     ${st.sel ? `<span class="tick">${on ? '✓' : ''}</span>` : ''}
     <div class="pic exicon">运动</div>
     <div class="info">
-      <div class="t1">${hm(m.start)}${m.end ? '–' + hm(m.end) + ` · ${min} 分钟` : ''}
-        ${open ? '<span class="tag open">还没记结束</span>' : ''}${m.updatedAt > t ? '<span class="tag new">未导出</span>' : ''}</div>
+      <div class="t1">${hm(m.start)}${open ? '' : ` · ${min} 分钟`}
+        ${open ? '<span class="tag open">还没记时长</span>' : ''}${m.updatedAt > t ? '<span class="tag new">未导出</span>' : ''}</div>
       <div class="t2"><b>${esc(m.type)}</b>${m.note ? ' · ' + esc(m.note) : ''}</div>
     </div>
     ${open && !st.sel ? `<button class="endbtn" data-endex="${m.id}">结束</button>` : ''}</div>`;
@@ -570,15 +623,16 @@ function openExEdit(id) {
   const m = st.meals.find((x) => x.id === id);
   document.querySelector('.sheet-bg')?.remove();
   st.editing = id;
+  const types = exTypeList();
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
   bg.innerHTML = `<div class="sheet">
     <div class="bar"><h3>运动</h3><span class="help" id="eStatus">改动会自动保存</span><button class="primary" id="eDone">完成</button></div>
-    <label class="f">运动种类</label><input id="xType" value="${esc(m.type)}" list="xTypes">
-    <datalist id="xTypes">${exTypeList().map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
+    <label class="f">运动种类</label>
+    <select id="xType">${[...new Set([...types, m.type])].map((t) => `<option ${t === m.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
     <label class="f">开始时间</label><input type="datetime-local" step="60" id="xStart" value="${m.start.slice(0, 16)}">
-    <label class="f">结束时间</label>
-    <div class="row"><input type="datetime-local" step="60" id="xEnd" value="${m.end ? m.end.slice(0, 16) : ''}"><button id="xNow" style="flex:none">现在</button><button id="xClr" style="flex:none">清空</button></div>
-    <p class="help">可以以后再补。没填结束时间的运动，列表里用橙色显示。</p>
+    <label class="f">时长（分钟）</label>
+    <div class="row"><input type="number" inputmode="numeric" min="0" max="600" id="xDur" placeholder="还没记，可以以后补" value="${m.durationMin ?? ''}"><button id="xNow" style="flex:none">算到现在</button></div>
+    <p class="help">可以以后再补。没记时长的运动，列表里用橙色显示。「算到现在」= 现在 − 开始时间。</p>
     <label class="f">备注</label><textarea id="xNote" placeholder="例：餐后 15 分钟开始、心率 120 左右">${esc(m.note)}</textarea>
     <div style="margin-top:18px"><button class="danger" id="eDel" style="width:100%">删除这条运动</button></div>
   </div>`;
@@ -587,22 +641,20 @@ function openExEdit(id) {
   const latest = () => st.meals.find((x) => x.id === id) || m;
   const save = async () => {
     const m = latest();
-    const sv = $('#xStart', bg).value, ev = $('#xEnd', bg).value;
+    const sv = $('#xStart', bg).value, dv = $('#xDur', bg).value.trim();
     if (sv && sv !== m.start.slice(0, 16)) m.start = sv + ':00';
-    let bad = false;
-    if (!ev) m.end = null;
-    else if (ev + ':59' <= m.start) bad = true; // 结束早于开始：这一项不存
-    else if (!m.end || ev !== m.end.slice(0, 16)) m.end = ev + ':00';
-    m.type = $('#xType', bg).value.trim() || m.type;
+    const dur = dv === '' ? null : Math.round(Number(dv));
+    const bad = dv !== '' && !(dur >= 0 && dur <= 600);
+    if (!bad) m.durationMin = dur; // 填错只是这一项不存
+    m.type = $('#xType', bg).value || m.type;
     m.note = $('#xNote', bg).value.trim();
     await putMeal(m);
-    status(bad ? '结束时间要晚于开始时间（这项没存，其他已存）' : '已自动保存 ' + localIso().slice(11, 16));
+    status(bad ? '时长要填 0–600 的分钟数（这项没存，其他已存）' : '已自动保存 ' + localIso().slice(11, 16));
     render();
   };
   const schedule = () => { status('保存中…'); saveFn = save; clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 500); };
-  bg.querySelectorAll('input, textarea').forEach((el) => el.addEventListener(el.type === 'datetime-local' ? 'change' : 'input', schedule));
-  $('#xNow', bg).onclick = () => { $('#xEnd', bg).value = localIso().slice(0, 16); schedule(); };
-  $('#xClr', bg).onclick = () => { $('#xEnd', bg).value = ''; schedule(); };
+  bg.querySelectorAll('input, textarea, select').forEach((el) => el.addEventListener(el.type === 'datetime-local' || el.tagName === 'SELECT' ? 'change' : 'input', schedule));
+  $('#xNow', bg).onclick = () => { const sv = $('#xStart', bg).value; $('#xDur', bg).value = Math.min(600, minsSince(sv ? sv + ':00' : latest().start)); schedule(); };
   bg.addEventListener('click', (e) => { if (e.target === bg) closeSheet(); });
   $('#eDone', bg).onclick = closeSheet;
   $('#eDel', bg).onclick = async () => {

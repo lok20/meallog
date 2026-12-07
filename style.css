@@ -103,3 +103,4 @@ button.album { width: 100%; margin: 2px 0 4px; }
 .tag.open { background: var(--warn); color: #fff; }
 .endbtn { flex: none; padding: 8px 14px; background: var(--warn); color: #fff; border-color: var(--warn); font-weight: 600; }
 .foot .help .link { font-size: 12px; padding: 0; }
+.trow { margin-top: 8px; }

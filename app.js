@@ -21,7 +21,9 @@ const slotOf = (m) => (m.snack ? 4 : mainSlot(m.start));
 const durMin = (m) => (m.durationMin != null ? m.durationMin : m.end ? Math.round((parseLocal(m.end) - parseLocal(m.start)) / 60000) : null);
 const endOf = (start, dur) => (dur == null ? null : localIso(new Date(parseLocal(start).getTime() + dur * 60000)));
 // 旧记录（有吃完时间、有「哪一顿」）换算成新字段：用时、加餐；end/slot 由它们推出来，导出时照样带上
+const isEx = (m) => m.kind === 'exercise';
 function normalize(m) {
+  if (isEx(m)) { m.photos ??= []; return m; } // 运动：只有种类、开始、结束（可空）、备注
   if (m.snack === undefined) m.snack = m.slot === 4;
   m.durationMin = durMin(m);
   m.end = endOf(m.start, m.durationMin);
@@ -200,10 +202,57 @@ async function startMeal(withPhoto) {
   openEdit(m.id, true);
 }
 
+// ---------- 运动 ----------
+const EX_TYPES = ['快走', '跑步', '骑车', '力量训练', '游泳', '拉伸 / 瑜伽', '爬楼梯', '球类'];
+const newEx = (start, type) => ({ id: uid(), kind: 'exercise', start, end: null, type, note: '', photos: [], createdAt: Date.now(), deleted: false });
+const exMin = (m) => (m.end ? Math.round((parseLocal(m.end) - parseLocal(m.start)) / 60000) : null);
+// 最近用过的自填种类排在常用种类后面
+function exTypeList() {
+  const seen = new Set(EX_TYPES), extra = [];
+  for (const m of st.meals) if (isEx(m) && !m.deleted && m.type && !seen.has(m.type)) { seen.add(m.type); extra.push(m.type); }
+  return [...EX_TYPES, ...extra.slice(0, 6)];
+}
+// 点「运动」那一刻就是开始时间；选完种类才真正记下
+function openExPicker() {
+  const start = localIso();
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet menu">
+    <p class="help" style="margin:0 0 4px">开始运动：<b>${hm(start)}</b>（按点「运动」那一刻）。选一种：</p>
+    <div class="exgrid">${exTypeList().map((t) => `<button class="extype" data-t="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+    <div class="row" style="margin-top:8px"><input id="xOther" placeholder="其他，自己写，例：跳绳"><button id="xOtherGo" style="flex:none">开始</button></div>
+    <button id="xCancel">取消</button></div>`;
+  document.body.appendChild(bg);
+  const go = async (type) => {
+    type = type.trim(); if (!type) return;
+    bg.remove();
+    const m = newEx(start, type);
+    await putMeal(m); await load();
+    toast(`开始记运动：${type} ${hm(start)}。做完点卡片上的「结束」`);
+  };
+  bg.querySelectorAll('.extype').forEach((b) => (b.onclick = () => go(b.dataset.t)));
+  $('#xOtherGo', bg).onclick = () => go($('#xOther', bg).value);
+  $('#xCancel', bg).onclick = () => bg.remove();
+  bg.onclick = (e) => { if (e.target === bg) bg.remove(); };
+}
+async function endExNow(id) {
+  const m = st.meals.find((x) => x.id === id);
+  if (!m) return;
+  const now = localIso();
+  const h = (parseLocal(now) - parseLocal(m.start)) / 3600000;
+  // 隔太久才点，多半是忘了点：让你自己填结束时间
+  if (h > 4) { toast(`已经过了 ${Math.round(h)} 小时，请填实际结束时间`); openEdit(id); return; }
+  m.end = now; await putMeal(m); await load();
+  toast(`${m.type} 结束，${exMin(m)} 分钟`);
+}
+
 // 复制一顿：吃的东西一样（内容、加餐、测试餐信息），开吃时间换成现在；照片、用时、备注不带（那是那一顿自己的）
 async function copyMeal(id) {
   const src = st.meals.find((x) => x.id === id);
   if (!src) return;
+  if (isEx(src)) { // 运动：同一种，开始时间是现在
+    const e = newEx(localIso(), src.type); await putMeal(e); await load();
+    toast(`开始记运动：${src.type} ${hm(e.start)}`); return;
+  }
   const m = newMeal(localIso());
   Object.assign(m, { text: src.text, snack: src.snack, test: src.test, group: src.group, subject: src.subject });
   await putMeal(m);
@@ -214,11 +263,11 @@ async function copyMeal(id) {
 async function deleteSelected() {
   const ids = [...(st.sel || [])];
   if (!ids.length) return;
-  if (!confirm(`删除选中的 ${ids.length} 顿？（导出时会告诉电脑端这些删了）`)) return;
+  if (!confirm(`删除选中的 ${ids.length} 条？（导出时会告诉电脑端这些删了）`)) return;
   for (const id of ids) { const m = st.meals.find((x) => x.id === id); if (m) { m.deleted = true; await putMeal(m); } }
   st.sel = null;
   await load();
-  toast(`已删除 ${ids.length} 顿`);
+  toast(`已删除 ${ids.length} 条`);
 }
 // 长按卡片弹出的菜单
 function openCardMenu(id) {
@@ -226,8 +275,8 @@ function openCardMenu(id) {
   if (!m) return;
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
   bg.innerHTML = `<div class="sheet menu">
-    <p class="help" style="margin:0 0 10px">${SLOT[slotOf(m)]} ${hm(m.start)} · ${m.text ? esc(m.text) : '还没写吃了什么'}</p>
-    <button class="primary" id="cCopy">复制成新的一顿<small>内容一样，开吃时间是现在</small></button>
+    <p class="help" style="margin:0 0 10px">${isEx(m) ? `运动 ${hm(m.start)} · ${esc(m.type)}` : `${SLOT[slotOf(m)]} ${hm(m.start)} · ${m.text ? esc(m.text) : '还没写吃了什么'}`}</p>
+    <button class="primary" id="cCopy">${isEx(m) ? `再来一次「${esc(m.type)}」<small>开始时间是现在</small>` : '复制成新的一顿<small>内容一样，开吃时间是现在</small>'}</button>
     <button id="cSel">多选（可批量删除）</button>
     <button id="cCancel">取消</button></div>`;
   document.body.appendChild(bg);
@@ -260,8 +309,9 @@ async function exportZip(all) {
   const list = all ? st.meals : unexported();
   if (!list.length) { toast('没有需要导出的'); return; }
   const files = [];
-  const meals = [];
+  const meals = [], exercises = [];
   for (const m of list) {
+    if (isEx(m)) { exercises.push({ id: m.id, type: m.type, start: m.start, end: m.end, durationMin: exMin(m), note: m.note, createdAt: m.createdAt, updatedAt: m.updatedAt, deleted: m.deleted }); continue; }
     const ph = [];
     for (const pid of m.photos) {
       const p = await getPhoto(pid);
@@ -272,7 +322,7 @@ async function exportZip(all) {
     }
     meals.push({ ...m, photos: ph, durationMin: durMin(m) });
   }
-  const meta = { app: 'meallog', version: 1, exportedAt: localIso(), tzOffsetMin: -new Date().getTimezoneOffset(), since: all ? null : t0, meals };
+  const meta = { app: 'meallog', version: 1, exportedAt: localIso(), tzOffsetMin: -new Date().getTimezoneOffset(), since: all ? null : t0, meals, exercises };
   files.unshift({ name: 'meals.json', data: new TextEncoder().encode(JSON.stringify(meta, null, 1)) });
   const blob = makeZip(files);
   const fname = `meallog_${localIso().replace(/[-:]/g, '').replace('T', '_')}.zip`;
@@ -321,18 +371,18 @@ function render() {
   const live = st.meals.filter((x) => !x.deleted);
   for (const m of live) (days[m.start.slice(0, 10)] ??= []).push(m);
   const sel = st.sel;
-  const head = sel ? `<div class="selbar"><button id="sCancel">取消</button><b>已选 ${sel.size} 顿</b>
+  const head = sel ? `<div class="selbar"><button id="sCancel">取消</button><b>已选 ${sel.size} 条</b>
       <button id="sAll">${sel.size === live.length && live.length ? '全不选' : '全选'}</button><button class="danger" id="sDel" ${sel.size ? '' : 'disabled'}>删除</button></div>`
     : `<div class="top"><h1>吃饭记录</h1>
-      <button class="badge ${ux ? '' : 'ok'}" id="bExport">${ux ? `${ux} 顿没导出 · 导出` : '都已导出'}</button></div>
+      <button class="badge ${ux ? '' : 'ok'}" id="bExport">${ux ? `${ux} 条没导出 · 导出` : '都已导出'}</button></div>
     <button class="big go" id="bStart" style="margin-top:8px">开吃<small>拍一张照就记下这一顿（时间按点按钮那一刻）</small></button>
-    <button id="bStartNoPh" style="width:100%;margin-top:8px">开吃（不拍照）</button>`;
+    <div class="row" style="margin-top:8px"><button id="bStartNoPh">开吃（不拍照）</button><button class="exbtn" id="bEx">运动</button></div>`;
   app.innerHTML = `<div class="wrap ${sel ? 'selecting' : ''}">
     ${head}
-    ${Object.keys(days).length ? Object.entries(days).map(([d, ms]) => `<div class="day">${dayLabel(d)}</div>${ms.map(mealRow).join('')}`).join('')
+    ${Object.keys(days).length ? Object.entries(days).map(([d, ms]) => `<div class="day">${dayLabel(d)}</div>${ms.map((m) => (isEx(m) ? exRow(m) : mealRow(m))).join('')}`).join('')
       : '<div class="empty-list">还没有记录。吃饭前点上面的「开吃」。</div>'}
-    ${sel ? '' : `<p class="help" style="text-align:center;margin-top:14px">长按一顿可以复制或多选删除</p>
-    <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button><div class="help ver">${verText()}</div></div>`}
+    ${sel ? '' : `<p class="help" style="text-align:center;margin-top:14px">长按一条可以复制或多选删除</p>
+    <div class="foot"><button class="link" id="bMore">导出全部 · 说明</button><div class="help"><span class="ver">${verText()}</span> · <button class="link" id="bUpd">检查更新</button></div></div>`}
   </div>`;
   if (sel) {
     $('#sCancel').onclick = () => { st.sel = null; render(); };
@@ -343,7 +393,10 @@ function render() {
     $('#bMore').onclick = openMore;
     $('#bStart').onclick = () => startMeal(true);
     $('#bStartNoPh').onclick = () => startMeal(false);
+    $('#bEx').onclick = openExPicker;
+    $('#bUpd').onclick = () => checkUpdate(true);
   }
+  app.querySelectorAll('[data-endex]').forEach((b) => (b.onclick = (e) => { e.stopPropagation(); endExNow(b.dataset.endex); }));
   app.querySelectorAll('.meal').forEach((el) => {
     const id = el.dataset.id;
     el.onclick = () => {
@@ -372,6 +425,21 @@ function mealRow(m) {
         ${m.test ? `<span class="tag test">测试${m.group ? ' ' + esc(m.group) : ''}</span>` : ''}${m.updatedAt > t ? '<span class="tag new">未导出</span>' : ''}</div>
       <div class="t2 ${m.text ? '' : 'empty'}">${m.text ? esc(m.text) : '还没写吃了什么'}</div>
     </div></div>`;
+}
+function exRow(m) {
+  const t = LS.get('lastExport') || 0;
+  const on = st.sel?.has(m.id);
+  const min = exMin(m);
+  const open = !m.end;
+  return `<div class="meal ex ${open ? 'open' : ''} ${on ? 'on' : ''}" data-id="${m.id}">
+    ${st.sel ? `<span class="tick">${on ? '✓' : ''}</span>` : ''}
+    <div class="pic exicon">运动</div>
+    <div class="info">
+      <div class="t1">${hm(m.start)}${m.end ? '–' + hm(m.end) + ` · ${min} 分钟` : ''}
+        ${open ? '<span class="tag open">还没记结束</span>' : ''}${m.updatedAt > t ? '<span class="tag new">未导出</span>' : ''}</div>
+      <div class="t2"><b>${esc(m.type)}</b>${m.note ? ' · ' + esc(m.note) : ''}</div>
+    </div>
+    ${open && !st.sel ? `<button class="endbtn" data-endex="${m.id}">结束</button>` : ''}</div>`;
 }
 async function fillThumbs(box, m, removable) {
   box.innerHTML = '';
@@ -406,6 +474,7 @@ function refreshSheetPhotos(m) { const box = $('#eThumbs'); if (box && m) { fill
 function openEdit(id, isNew = false) { // isNew：刚新建的这一顿，「完成」旁边多一个「取消」= 不记
   const m = st.meals.find((x) => x.id === id);
   if (!m) return;
+  if (isEx(m)) return openExEdit(id);
   document.querySelector('.sheet-bg')?.remove();
   st.editing = id;
   // 勾了「这是测试餐」、还没填测试组时：列出最近 30 天的测试餐当模板，同组同内容的只留最新一顿
@@ -497,6 +566,51 @@ function openEdit(id, isNew = false) { // isNew：刚新建的这一顿，「完
     const m = latest(); m.deleted = true; await putMeal(m); closeSheet(); await load(); toast('已删除');
   };
 }
+function openExEdit(id) {
+  const m = st.meals.find((x) => x.id === id);
+  document.querySelector('.sheet-bg')?.remove();
+  st.editing = id;
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet">
+    <div class="bar"><h3>运动</h3><span class="help" id="eStatus">改动会自动保存</span><button class="primary" id="eDone">完成</button></div>
+    <label class="f">运动种类</label><input id="xType" value="${esc(m.type)}" list="xTypes">
+    <datalist id="xTypes">${exTypeList().map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
+    <label class="f">开始时间</label><input type="datetime-local" step="60" id="xStart" value="${m.start.slice(0, 16)}">
+    <label class="f">结束时间</label>
+    <div class="row"><input type="datetime-local" step="60" id="xEnd" value="${m.end ? m.end.slice(0, 16) : ''}"><button id="xNow" style="flex:none">现在</button><button id="xClr" style="flex:none">清空</button></div>
+    <p class="help">可以以后再补。没填结束时间的运动，列表里用橙色显示。</p>
+    <label class="f">备注</label><textarea id="xNote" placeholder="例：餐后 15 分钟开始、心率 120 左右">${esc(m.note)}</textarea>
+    <div style="margin-top:18px"><button class="danger" id="eDel" style="width:100%">删除这条运动</button></div>
+  </div>`;
+  document.body.appendChild(bg);
+  const status = (t) => { const e = $('#eStatus', bg); if (e) e.textContent = t; };
+  const latest = () => st.meals.find((x) => x.id === id) || m;
+  const save = async () => {
+    const m = latest();
+    const sv = $('#xStart', bg).value, ev = $('#xEnd', bg).value;
+    if (sv && sv !== m.start.slice(0, 16)) m.start = sv + ':00';
+    let bad = false;
+    if (!ev) m.end = null;
+    else if (ev + ':59' <= m.start) bad = true; // 结束早于开始：这一项不存
+    else if (!m.end || ev !== m.end.slice(0, 16)) m.end = ev + ':00';
+    m.type = $('#xType', bg).value.trim() || m.type;
+    m.note = $('#xNote', bg).value.trim();
+    await putMeal(m);
+    status(bad ? '结束时间要晚于开始时间（这项没存，其他已存）' : '已自动保存 ' + localIso().slice(11, 16));
+    render();
+  };
+  const schedule = () => { status('保存中…'); saveFn = save; clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 500); };
+  bg.querySelectorAll('input, textarea').forEach((el) => el.addEventListener(el.type === 'datetime-local' ? 'change' : 'input', schedule));
+  $('#xNow', bg).onclick = () => { $('#xEnd', bg).value = localIso().slice(0, 16); schedule(); };
+  $('#xClr', bg).onclick = () => { $('#xEnd', bg).value = ''; schedule(); };
+  bg.addEventListener('click', (e) => { if (e.target === bg) closeSheet(); });
+  $('#eDone', bg).onclick = closeSheet;
+  $('#eDel', bg).onclick = async () => {
+    if (!confirm('删除这条运动？')) return;
+    clearTimeout(saveTimer); saveFn = null;
+    const m = latest(); m.deleted = true; await putMeal(m); closeSheet(); await load(); toast('已删除');
+  };
+}
 // 切到后台 / 锁屏前把没存的改动存掉
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
 window.addEventListener('pagehide', () => { flushSave(); });
@@ -544,6 +658,22 @@ let reloadAfterEdit = false;
 // 版本号只在 sw.js 的 VERSION 里写一处，界面问 service worker 要
 let appVer = '';
 const verText = () => (appVer ? '版本 ' + appVer : '');
+// 主屏幕 app 从后台切回来不会重新加载：主动去网上看最新版本号，不一样就更新并刷新
+async function checkUpdate(manual) {
+  try {
+    const txt = await (await fetch('sw.js?check=' + Date.now(), { cache: 'no-store' })).text();
+    const v = (txt.match(/VERSION = '([^']+)'/) || [])[1];
+    if (!v) throw new Error('no version');
+    const latestV = v.replace(/^meallog-/, '');
+    if (appVer && latestV === appVer) { if (manual) toast('已经是最新版 ' + appVer); return; }
+    if (!appVer && !manual) return; // 还不知道自己是哪版：等下次
+    if (manual) toast('有新版本 ' + latestV + '，正在更新…');
+    const r = await navigator.serviceWorker?.getRegistration();
+    await r?.update();
+    // 新 service worker 接管时会自动刷新；3 秒还没动静就直接刷新
+    setTimeout(() => { if (st.editing) reloadAfterEdit = true; else location.reload(); }, 3000);
+  } catch (e) { if (manual) toast('没检查成功（没网？）'); }
+}
 function askVersion() {
   const sw = navigator.serviceWorker?.controller;
   if (sw) sw.postMessage('version');
@@ -564,9 +694,8 @@ if ('serviceWorker' in navigator) {
     if (st.editing) { reloadAfterEdit = true; return; }
     await flushSave(); location.reload();
   });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => {});
-  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(false); });
+  setTimeout(() => checkUpdate(false), 3000); // 打开时也查一次
 }
 window.__ml = { st, load, allMeals };
 load().catch((e) => { $('#app').innerHTML = `<div class="wrap"><p>打不开本地数据库：${esc(e.message)}</p><p class="help">Safari 无痕模式下不能用。</p></div>`; });

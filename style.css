@@ -93,3 +93,13 @@ button:disabled { opacity: .4; }
 .foot .ver { margin-top: 6px; }
 button.album { width: 100%; margin: 2px 0 4px; }
 #eCancel { margin-right: 6px; }
+.exbtn { background: var(--surface); color: var(--go); border-color: var(--go); font-weight: 600; }
+.exgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.sheet.menu .exgrid button { margin-top: 0; }
+.meal.ex { border-left: 4px solid var(--go); }
+.meal.ex.open { border-color: var(--warn); border-left-color: var(--warn); background: var(--warn-bg); }
+.exicon { display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600; color: var(--go); }
+.meal.ex.open .exicon { color: var(--warn); }
+.tag.open { background: var(--warn); color: #fff; }
+.endbtn { flex: none; padding: 8px 14px; background: var(--warn); color: #fff; border-color: var(--warn); font-weight: 600; }
+.foot .help .link { font-size: 12px; padding: 0; }
